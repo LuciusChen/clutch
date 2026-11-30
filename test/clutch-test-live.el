@@ -3426,7 +3426,7 @@ output, as a remote file does, and keeps every row in order."
         (ignore-errors (clutch-db-query conn drop-sql))))))
 
 (ert-deftest clutch-test-live-mysql-join-result-pagination ()
-  "A pageable MySQL join can count its rows when its labels are distinct."
+  "Last-page navigation should preserve both columns of a MySQL join."
   :tags '(:clutch-live)
   (unless (clutch-test-live-backend-capability-p :duplicate-column-join)
     (ert-skip (clutch-test-capability-skip-message :duplicate-column-join)))
@@ -3468,19 +3468,19 @@ output, as a remote file does, and keeps every row in order."
                 (should-not clutch--result-server-pageable)
                 (should-not clutch--result-server-rewritable)
                 (should-not clutch--result-source-table))
-              (clutch-test--execute-live-select conn (concat "SELECT a.id, b.id AS ID" join))
-              (with-current-buffer result-name
-                (should clutch--page-has-more)
-                (should-error (clutch-result-count-total) :type 'user-error))
-              (clutch-test--execute-live-select conn (concat "SELECT a.id, b.label" join " ORDER BY a.id"))
-              (with-current-buffer result-name
-                (should-not clutch--result-server-rewritable)
-                (should (equal clutch--result-rows '((1 "a1"))))
-                (call-interactively (key-binding (kbd "M->")))
-                (clutch-test--await-queries)
-                (should (= clutch--page-total-rows 2))
-                (should (equal clutch--result-rows '((2 "b2"))))
-                (should-not clutch--page-has-more))))
+              (dolist (alias '("label" "id"))
+                (ert-info (alias)
+                  (clutch-test--execute-live-select
+                   conn (concat "SELECT a.id, b.label AS " alias join " ORDER BY a.id"))
+                  (with-current-buffer result-name
+                    (should-not clutch--result-server-rewritable)
+                    (should (equal clutch--result-rows '((1 "a1"))))
+                    (call-interactively (key-binding (kbd "M->")))
+                    (clutch-test--await-queries)
+                    (should (= clutch--page-total-rows 2))
+                    (should (equal clutch--result-columns (list "id" alias)))
+                    (should (equal clutch--result-rows '((2 "b2"))))
+                    (should-not clutch--page-has-more))))))
         (ignore-errors (clutch-db-query conn drop-b))
         (ignore-errors (clutch-db-query conn drop-a))))))
 

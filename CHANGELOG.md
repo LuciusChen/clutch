@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `#` and `M->` can count and reach the last page of a JOIN whose output columns have distinct, nonempty names.
+- `M->` can reach the last page of a JOIN even when two columns have the same name. Row-locking SELECTs skip automatic counts.
 
 ## 0.8.2 - 2026-11-28
 

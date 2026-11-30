@@ -1058,7 +1058,7 @@ when its continuation fails."
                     ((symbol-function 'clutch--present-statement-outcome)
                      (lambda (&rest _) (error "Display failed")))
                     ((symbol-function 'message) #'ignore))
-            (clutch-result--export-pages "SELECT id FROM t" "SELECT id FROM t" 2
+            (clutch-result--read-query-batches "SELECT id FROM t" "SELECT id FROM t" 2
                                          #'ignore
                                          (lambda (err) (push err completions)))
             (funcall (cdar finishes) nil '(clutch-db-error "connection reset"))
@@ -1119,7 +1119,7 @@ which `clutch-test--with-global-export-limits' kills."
       (clutch-test--init-result-state
        (list :columns '("id") :rows '((1)) :connection connection
              :base-query query :server-pageable t :result-max-rows 2))
-      (clutch-result--export-pages query query 2 #'ignore done))
+      (clutch-result--read-query-batches query query 2 #'ignore done))
     buffer))
 
 (ert-deftest clutch-test-export-raises-runtime-limits-while-it-runs ()
@@ -1243,7 +1243,7 @@ a buffer that holds no connection, or holds another one."
                     ((symbol-function 'clutch--show-execution-error)
                      (lambda (&rest _) (setq shown t) "failed"))
                     ((symbol-function 'message) #'ignore))
-            (clutch-result--export-pages "SELECT id FROM t" "SELECT id FROM t" 2
+            (clutch-result--read-query-batches "SELECT id FROM t" "SELECT id FROM t" 2
                                          #'ignore
                                          (lambda (err) (push err completions)))
             ;; A disconnect elsewhere clears the result's connection.
@@ -1285,7 +1285,7 @@ runs, and a disconnect from one of them clears the result's connection."
                            (with-temp-buffer
                              (clutch--invalidate-derived-buffers conn)))))
                       ((symbol-function 'message) #'ignore))
-              (clutch-result--export-pages
+              (clutch-result--read-query-batches
                "SELECT i FROM n ORDER BY i" "SELECT i FROM n ORDER BY i" 2
                #'ignore (lambda (err) (push err completions)))))
           (should (= (length pages) 1))
@@ -1585,16 +1585,16 @@ asks as a plain DELETE does."
       (should (equal (mapcar #'car clutch--local-sort-original-rows)
                      '(4 5 6))))))
 
-(ert-deftest clutch-test-count-total-errors-for-nonrewritable-query-result ()
-  "COUNT should not wrap arbitrary query results in a derived table."
-  (clutch-test--with-result-state
-      (:connection (make-clutch-test-conn)
-       :server-rewritable nil
-       :base-query "SELECT a.*, b.* FROM a JOIN b ON a.id = b.id LIMIT 10"
-       :last-query "SELECT a.*, b.* FROM a JOIN b ON a.id = b.id LIMIT 10")
-    (let ((err (should-error (clutch-result-count-total) :type 'user-error)))
-      (should (string-match-p "Server-side count"
-                              (error-message-string err))))))
+(ert-deftest clutch-test-count-total-refuses-limited-and-locking-queries ()
+  "Counting must respect pagination and locks, including locks in a subquery."
+  (dolist (case '(("SELECT * FROM t LIMIT 10" nil "Server-side count")
+                  ("SELECT * FROM t FOR UPDATE" t "lock additional rows")
+                  ("SELECT * FROM (SELECT * FROM t FOR /* row */ KEY SHARE) q" t "lock additional rows")))
+    (pcase-let ((`(,sql ,pageable ,reason) case))
+      (clutch-test--with-result-state
+          (:connection (make-clutch-test-conn) :server-pageable pageable :base-query sql)
+        (should (string-match-p reason (error-message-string
+                                        (should-error (clutch-result-count-total) :type 'user-error))))))))
 
 (ert-deftest clutch-test-result-query-commands-ensure-connection-before-query ()
   "Result query commands should reconnect before querying."

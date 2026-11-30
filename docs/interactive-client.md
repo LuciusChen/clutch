@@ -78,7 +78,7 @@ Run `M-x clutch-export-query` (or `C-c ? e`) to export one read-only `SELECT` (i
 | `M-n` / `M-p` | Alias for next / previous row |
 | `N` / `P` | Next / previous page (SQL pagination) |
 | `M->` / `M-<` | Last row window / first page |
-| `#` | Count all rows of a pageable query, including a JOIN with distinct, nonempty column labels. `M->` uses this count when the total is unknown. |
+| `#` | Count all rows of a pageable query. With repeated or empty column names, Clutch reads the result in batches. `M->` can use the same read to show the last page. Queries with an explicit `FOR UPDATE` or related locking clause cannot be counted. |
 | `A` | Aggregate numeric values (region or current cell; `C-u A` enters refine mode) |
 | `]` / `[` | Scroll right / left by column boundary |
 | `=` / `-` | Widen / narrow current column |

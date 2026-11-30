@@ -23,6 +23,7 @@
 (require 'clutch-edit)
 (require 'clutch-viz)
 (require 'json)
+(require 'ring)
 (require 'subr-x)
 (require 'text-property-search)
 (require 'transient)
@@ -485,10 +486,9 @@ Sessions with the same label use the same base name."
   clutch--result-server-rewritable)
 
 (defun clutch-result--server-countable-p ()
-  "Return non-nil if the base query can supply a derived table for COUNT."
+  "Return non-nil when counting this result will not replay a row lock."
   (and clutch--result-server-pageable
-       (not (member "" clutch--result-columns))
-       (clutch--unique-result-labels-p clutch--result-column-defs)))
+       (not (clutch-db-sql-locks-rows-p (or (clutch-result--effective-query) "")))))
 
 (defconst clutch-result--action-requirements
   '((sql-mutation . (:surface sql))
@@ -902,29 +902,37 @@ loaded."
                  clutch--order-by order-by
                  clutch--local-sort-original-rows nil
                  clutch--local-sort-column-index nil))
-         (clutch-result--install-page-state
-          (clutch-db-result-columns result) rows elapsed
-          page-num
-          :row-identity-prep row-identity-prep
-          :page-offset offset
-          :page-has-more has-more)
-         (when (and clutch--sort-column (null clutch--order-by))
-           (setq clutch--local-sort-original-rows
-                 (copy-sequence clutch--result-rows))
-           (clutch-result--sort-local-page
-            clutch--sort-column clutch--sort-descending
-            clutch--local-sort-column-index))
-         (clutch--refresh-display)
-         (message "%s"
-                  (or success-message
-                      (format "Rows %s loaded (%s, %s row%s)"
-                              (clutch--message-count
-                               (format "%d-%d" (if rows (1+ offset) 0)
-                                       (+ offset (length rows))))
-                              (clutch--message-literal
-                               (clutch--format-elapsed elapsed))
-                              (clutch--message-count (length rows))
-                              (if (= (length rows) 1) "" "s")))))))))
+         (clutch-result--show-page (clutch-db-result-columns result) rows elapsed
+                                   page-num offset has-more success-message))))))
+
+(defun clutch-result--show-page (columns rows elapsed page-num offset has-more
+                                         &optional success-message)
+  "Show COLUMNS and ROWS for PAGE-NUM at OFFSET, preserving local sorting.
+ELAPSED is the fetch time and HAS-MORE records the lookahead.
+SUCCESS-MESSAGE overrides the row range announcement."
+  (clutch-result--install-page-state
+   columns rows elapsed
+   page-num
+   :row-identity-prep clutch--result-query-prep
+   :page-offset offset
+   :page-has-more has-more)
+  (when (and clutch--sort-column (null clutch--order-by))
+    (setq clutch--local-sort-original-rows
+          (copy-sequence clutch--result-rows))
+    (clutch-result--sort-local-page
+     clutch--sort-column clutch--sort-descending
+     clutch--local-sort-column-index))
+  (clutch--refresh-display)
+  (message "%s"
+           (or success-message
+               (format "Rows %s loaded (%s, %s row%s)"
+                       (clutch--message-count
+                        (format "%d-%d" (if rows (1+ offset) 0)
+                                (+ offset (length rows))))
+                       (clutch--message-literal
+                        (clutch--format-elapsed elapsed))
+                       (clutch--message-count (length rows))
+                       (if (= (length rows) 1) "" "s")))))
 
 (defun clutch-result--display-dml (result sql elapsed)
   "Render a DML RESULT (INSERT/UPDATE/DELETE) with SQL and ELAPSED time."
@@ -1336,14 +1344,12 @@ Counts the rows first when their total is not yet known."
   (if clutch--page-total-rows
       (unless (clutch-result--load-last-page)
         (user-error "Already on last page"))
-    (clutch-result-count-total
-     (lambda ()
-       (unless (clutch-result--load-last-page)
-         (message "Already on last page"))))))
+    (clutch-result--count-rows t)))
 
-(defun clutch-result--load-last-page ()
-  "Load the last page of the counted rows unless it is shown.
-Return non-nil when the page starts loading."
+(defun clutch-result--load-last-page (&optional result elapsed)
+  "Show the last window unless it is already visible.
+Use RESULT from a completed scan when available, otherwise fetch it.
+ELAPSED is the duration of that scan.  Return non-nil on a move."
   (let* ((page-size clutch-result-max-rows)
          (last-page (max 0 (1- (ceiling clutch--page-total-rows
                                          (float page-size)))))
@@ -1352,7 +1358,13 @@ Return non-nil when the page starts loading."
                  (= (or clutch--page-offset
                         (* clutch--page-current page-size))
                     last-offset))
-      (clutch-result--execute-page last-page last-offset)
+      (if result
+          (progn
+            (clutch-result--confirm-discard-pending
+             "Discard staged changes and change page? " "Page change cancelled")
+            (clutch-result--show-page (clutch-db-result-columns result) (clutch-db-result-rows result)
+                                      elapsed last-page last-offset nil))
+        (clutch-result--execute-page last-page last-offset))
       t)))
 
 ;;;###autoload
@@ -1360,26 +1372,53 @@ Return non-nil when the page starts loading."
   "Query the total row count for the current base query without blocking.
 THEN, when non-nil, is called in this buffer once the count arrives."
   (interactive)
+  (clutch-result--count-rows nil then))
+
+(defun clutch-result--count-rows (last-page &optional then)
+  "Count this result.  When LAST-PAGE is non-nil, navigate to its end.
+Call THEN, when supplied, once the count is available."
   (unless (clutch-result--server-countable-p)
-    (user-error "Server-side count is not available for this query result"))
+    (user-error (if clutch--result-server-pageable
+                    "Counting this query could lock additional rows"
+                  "Server-side count is not available for this query result")))
   (clutch-result--require-connection)
   (let ((base (clutch-result--effective-query)))
     (clutch--ensure-connection)
     (clutch-result--refuse-if-moved)
-    (let ((count-sql (clutch-db-build-count-sql clutch-connection base)))
-      (clutch-result--run-query
-       count-sql count-sql
-       (lambda (result _elapsed)
-         (let ((count-val (caar (clutch-db-result-rows result))))
-           (setq-local clutch--page-total-rows
-                       (if (numberp count-val) count-val
-                         (string-to-number (format "%s" count-val)))))
-         (clutch--refresh-footer-line)
-         (force-mode-line-update)
-         (message "Total rows: %s"
-                  (clutch--message-count clutch--page-total-rows))
-         (when then
-           (funcall then)))))))
+    (cl-flet ((counted (total &optional result elapsed)
+                (setq-local clutch--page-total-rows total)
+                (clutch--refresh-footer-line)
+                (force-mode-line-update)
+                (message "Total rows: %s" (clutch--message-count total))
+                (when last-page
+                  (unless (clutch-result--load-last-page result elapsed)
+                    (message "Already on last page")))
+                (when then (funcall then))))
+      (if (and (not (member "" clutch--result-columns))
+               (clutch--unique-result-labels-p clutch--result-column-defs))
+          (let ((query (clutch-db-build-count-sql clutch-connection base)))
+            (clutch-result--run-query
+             query query
+             (lambda (result _elapsed)
+               (let ((n (caar (clutch-db-result-rows result))))
+                 (counted (if (numberp n) n (string-to-number (format "%s" n))))))))
+        ;; A top-level SELECT can return labels that a derived table rejects.
+        (let ((total 0) (start (float-time)) columns
+              (tail (and last-page (make-ring clutch-result-max-rows))))
+          (clutch-result--read-query-batches
+           base (clutch-result--effective-query (and tail (plist-get clutch--result-query-prep :sql)))
+           clutch-result-max-rows
+           (lambda (rows defs)
+             (cl-incf total (length rows))
+             (when tail
+               (when defs (setq columns defs))
+               (dolist (row rows) (ring-insert tail row))))
+           (lambda (err)
+             (unless err
+               (counted total (and tail (make-clutch-db-result
+                                         :columns columns :rows (nreverse (ring-elements tail))))
+                        (- (float-time) start))))
+           (and (not clutch--order-by) 'rows)))))))
 
 ;;;###autoload
 (defun clutch-result-rerun ()
@@ -3812,12 +3851,12 @@ Each batch has its own list spine."
     (funcall function nil)))
 
 (defun clutch-result--stream-consumer (function)
-  "Call FUNCTION in the export buffer while it still owns the running query."
+  "Call FUNCTION in the query buffer while it still owns the running query."
   (let ((buffer (current-buffer)) (conn clutch-connection))
     (cl-labels ((stopped ()
-                  (cond ((not (buffer-live-p buffer)) (error "Export stopped: its buffer was killed"))
+                  (cond ((not (buffer-live-p buffer)) (error "Query stopped: its buffer was killed"))
                         ((not (eq conn (buffer-local-value 'clutch-connection buffer)))
-                         (error "Export stopped: its buffer's connection changed"))
+                         (error "Query stopped: its buffer's connection changed"))
                         (t (plist-get (gethash conn clutch--running-queries) :cancelling)))))
       (lambda (&rest args)
         (if (stopped) 'stop
@@ -3844,17 +3883,14 @@ deliver decoded rows from one execution when no grid sort is pending."
             (funcall done nil))
         (clutch-result--refuse-if-moved)
         (let ((query (clutch-result--effective-query (plist-get clutch--result-query-prep :sql))))
-          (clutch-result--export-pages
+          (clutch-result--read-query-batches
            effective-sql query
            (and clutch--base-query
                 (or clutch--order-by
                     (not (clutch-db-sql-has-top-level-row-limit-p effective-sql)))
                 page-size)
            #'emit done
-           (when (and stream (not clutch--order-by))
-             (lambda (outcome)
-               (clutch-db-stream-rows-async
-                clutch-connection query (clutch-result--stream-consumer #'emit) outcome)))))))))
+           (and stream (not clutch--order-by) 'rows)))))))
 
 (defconst clutch-result--export-gc-threshold (* 32 1024 1024)
   "Garbage collection threshold in bytes while an export runs.
@@ -3905,19 +3941,18 @@ values, not a temporary binding in force when an export starts or ends."
             (set-default-toplevel-value 'read-process-output-max
                                         (plist-get limits :read))))))))
 
-(defun clutch-result--export-pages (sql query page-size emit done &optional stream)
-  "Fetch QUERY for an export of SQL, calling EMIT with rows and columns.
+(defun clutch-result--read-query-batches (sql query page-size emit done &optional stream)
+  "Fetch QUERY for SQL, calling EMIT with rows and columns.
 PAGE-SIZE pages QUERY, or nil fetches it whole.  STREAM, when non-nil, is
-tried first, in place of the pages: it is called with the function that
-takes the outcome, streams QUERY whole and returns non-nil once it runs,
-and EMIT then gets no rows when it ends.  DONE gets nil after the
-last page, or the error that stopped the export.  The pages run as one
-query activity, so \\[clutch-cancel-query-or-quit] cancels the export, also
+tried first.  The symbol \='rows uses decoded row batches.  A function
+takes the outcome callback and returns non-nil once it starts streaming.
+DONE gets nil after the last page, or the error that stopped the read.
+The pages run as one activity, so \\[clutch-cancel-query-or-quit] cancels the read, also
 when the page it cancels arrives first.  A page that the backend runs
 synchronously continues the loop instead of nesting the next one, so many
 pages need no deeper stack.  An error or a quit is signaled while the
 command runs and only reported once it has returned.  Killing the owning
-buffer, or changing its connection, stops the export."
+buffer, or changing its connection, stops the read."
   (let* ((conn clutch-connection)
          (buffer (current-buffer))
          (order-by clutch--order-by)
@@ -3927,6 +3962,12 @@ buffer, or changing its connection, stops the export."
                     (lambda () (when restore-limits (funcall restore-limits)))))
          (page-num 0)
          waiting)
+    (when (eq stream 'rows)
+      (setq stream (lambda (outcome)
+                     (clutch-db-stream-rows-async
+                      conn query
+                      (clutch-result--stream-consumer (lambda (rows) (funcall emit rows nil)))
+                      outcome))))
     (setq restore-limits (clutch-result--raise-export-limits))
     (cl-labels
         ((report (err)
@@ -3955,7 +3996,7 @@ buffer, or changing its connection, stops the export."
                                :result-context '(:keep-result-on-error t))))
              (settle error))
             (cancelled
-             (stop (if (eq cancelled 'confirmed) "Query cancelled" "Export cancelled")))
+             (stop (if (eq cancelled 'confirmed) "Query cancelled" "Query cancelled (result unchanged)")))
             (t
              (let ((rows (clutch-db-result-rows result)))
                (condition-case emit-error
@@ -3977,10 +4018,10 @@ buffer, or changing its connection, stops the export."
             activity conn handler
             :moved
             (lambda ()
-              (stop "Export stopped: its buffer's connection changed"))
+              (stop "Query stopped: its buffer's connection changed"))
             :killed
             (lambda ()
-              (stop "Export stopped: its buffer was killed"))))
+              (stop "Query stopped: its buffer was killed"))))
          (run ()
            ;; Fetch pages until one finishes asynchronously or the export ends.
            (catch 'wait
@@ -4226,7 +4267,7 @@ stops it.  Replace the destination only after the whole export succeeds."
        :map-batches
        (lambda (emit done)
          (let (export-columns)
-           (clutch-result--export-pages
+           (clutch-result--read-query-batches
             sql sql
             (unless (clutch-db-sql-has-top-level-row-limit-p sql) page-size)
             (lambda (rows columns)
