@@ -3425,8 +3425,8 @@ output, as a remote file does, and keeps every row in order."
                                          clutch--result-rows))))))))))
         (ignore-errors (clutch-db-query conn drop-sql))))))
 
-(ert-deftest clutch-test-live-mysql-limited-join-duplicate-columns-executes-flat ()
-  "MySQL limited JOIN results with duplicate column names should not be wrapped."
+(ert-deftest clutch-test-live-mysql-join-result-pagination ()
+  "A pageable MySQL join can count its rows when its labels are distinct."
   :tags '(:clutch-live)
   (unless (clutch-test-live-backend-capability-p :duplicate-column-join)
     (ert-skip (clutch-test-capability-skip-message :duplicate-column-join)))
@@ -3442,14 +3442,13 @@ output, as a remote file does, and keeps every row in order."
             (format "CREATE TABLE %s (id INT PRIMARY KEY, label VARCHAR(64))"
                     table-b))
            (insert-a
-            (format "INSERT INTO %s (id, name) VALUES (1, 'ann'), (2, 'bob')"
+            (format "INSERT INTO %s (id, name) VALUES (1, 'ann'), (2, 'bob'), (3, 'unmatched')"
                     table-a))
            (insert-b
-            (format "INSERT INTO %s (id, label) VALUES (1, 'a1'), (2, 'b2')"
+            (format "INSERT INTO %s (id, label) VALUES (1, 'a1'), (2, 'b2'), (4, 'unmatched')"
                     table-b))
-           (select-sql
-            (format "SELECT a.*, b.* FROM %s AS a JOIN %s AS b ON a.id = b.id LIMIT 10"
-                    table-a table-b))
+           (join (format " FROM %s AS a JOIN %s AS b ON a.id = b.id" table-a table-b))
+           (clutch-result-max-rows 1)
            (result-name (format " *clutch-dup-columns-live-%d*" (emacs-pid))))
       (unwind-protect
           (progn
@@ -3460,8 +3459,7 @@ output, as a remote file does, and keeps every row in order."
             (clutch-db-query conn insert-a)
             (clutch-db-query conn insert-b)
             (clutch-test--with-live-result-buffer result-name
-              (let ((clutch-result-max-rows 1))
-                (clutch-test--execute-live-select conn select-sql))
+              (clutch-test--execute-live-select conn (concat "SELECT a.*, b.*" join " LIMIT 10"))
               (with-current-buffer result-name
                 (should (equal clutch--result-columns
                                '("id" "name" "id" "label")))
@@ -3469,7 +3467,20 @@ output, as a remote file does, and keeps every row in order."
                 (should-not clutch--page-has-more)
                 (should-not clutch--result-server-pageable)
                 (should-not clutch--result-server-rewritable)
-                (should-not clutch--result-source-table))))
+                (should-not clutch--result-source-table))
+              (clutch-test--execute-live-select conn (concat "SELECT a.id, b.id AS ID" join))
+              (with-current-buffer result-name
+                (should clutch--page-has-more)
+                (should-error (clutch-result-count-total) :type 'user-error))
+              (clutch-test--execute-live-select conn (concat "SELECT a.id, b.label" join " ORDER BY a.id"))
+              (with-current-buffer result-name
+                (should-not clutch--result-server-rewritable)
+                (should (equal clutch--result-rows '((1 "a1"))))
+                (call-interactively (key-binding (kbd "M->")))
+                (clutch-test--await-queries)
+                (should (= clutch--page-total-rows 2))
+                (should (equal clutch--result-rows '((2 "b2"))))
+                (should-not clutch--page-has-more))))
         (ignore-errors (clutch-db-query conn drop-b))
         (ignore-errors (clutch-db-query conn drop-a))))))
 

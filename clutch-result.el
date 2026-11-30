@@ -173,7 +173,7 @@ recorded none.")
 (defvar-local clutch--result-server-pageable nil
   "Non-nil when server-side page navigation is safe for this result.")
 (defvar-local clutch--result-server-rewritable nil
-  "Non-nil when server-side sort/filter/count rewrites are safe.")
+  "Non-nil when server-side sorting and filtering are available.")
 (defvar-local clutch--result-column-defs nil
   "Full column definition plists from the last result.")
 (defvar-local clutch--result-columns nil
@@ -481,8 +481,14 @@ Sessions with the same label use the same base name."
   clutch--result-server-pageable)
 
 (defun clutch-result--server-rewritable-p ()
-  "Return non-nil when server-side sort/filter/count rewrites are safe here."
+  "Return non-nil when server-side sorting and filtering are available here."
   clutch--result-server-rewritable)
+
+(defun clutch-result--server-countable-p ()
+  "Return non-nil if the base query can supply a derived table for COUNT."
+  (and clutch--result-server-pageable
+       (not (member "" clutch--result-columns))
+       (clutch--unique-result-labels-p clutch--result-column-defs)))
 
 (defconst clutch-result--action-requirements
   '((sql-mutation . (:surface sql))
@@ -792,9 +798,7 @@ SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
              :resolution-context resolution-context))
       (when (and server-pageable (not (plist-member result-context :server-rewritable)))
         (setq-local clutch--result-server-rewritable
-                    (clutch--server-rewritable-result-p
-                     sql (cl-remove-if (lambda (col) (plist-get col :hidden))
-                                       clutch--result-column-defs))))
+                    (clutch--server-rewritable-result-p sql clutch--result-column-defs)))
       ;; A server-side filter result restores the query it filters.
       (when (plist-member result-context :where-filter)
         (setq-local clutch--base-query (plist-get result-context :base-query)
@@ -1356,7 +1360,7 @@ Return non-nil when the page starts loading."
   "Query the total row count for the current base query without blocking.
 THEN, when non-nil, is called in this buffer once the count arrives."
   (interactive)
-  (unless (clutch-result--server-rewritable-p)
+  (unless (clutch-result--server-countable-p)
     (user-error "Server-side count is not available for this query result"))
   (clutch-result--require-connection)
   (let ((base (clutch-result--effective-query)))
@@ -4934,7 +4938,7 @@ The connection comes from the cached render state, not from the server."
     ("g" "Re-execute"        clutch-result-rerun)
     ("x" "Preview SQL"        clutch-result--preview-sql)
     ("#" "Count total"       clutch-result-count-total
-     :if clutch-result--server-rewritable-p)
+     :if clutch-result--server-countable-p)
     ("A" "Aggregate"         clutch-result-aggregate)]
    ["Filter / Sort"
     ("/" "Client filter" clutch-result-filter

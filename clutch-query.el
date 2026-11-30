@@ -1045,24 +1045,27 @@ same-named projection with Clutch's hidden values."
 
 ;;;; SQL pagination helpers
 
+(defun clutch--unique-result-labels-p (columns)
+  "Return non-nil if the user-projected COLUMNS have distinct labels."
+  (let* ((projected (cl-remove-if (lambda (col) (plist-get col :hidden)) columns))
+         (seen (make-hash-table :test 'equal)))
+    (cl-loop for name in (clutch-db-result-column-names projected)
+             for key = (downcase name)
+             never (gethash key seen)
+             do (puthash key t seen))))
+
 (defun clutch--server-rewritable-result-p (sql columns)
-  "Return non-nil when SQL result COLUMNS are safe for derived-table rewrites.
+  "Return non-nil when SQL result COLUMNS allow server sorting and filtering.
 The check is intentionally conservative: the SQL must be a simple single-table
 SELECT without its own row limit, and the actual result labels must be
 unique.  After a WITH clause, the main statement is checked, so a CTE may be
 its table.  Arbitrary query results are displayed as result sets instead."
   (let* ((analysis-sql (cdr (clutch-db-sql-split-with-clause sql)))
-         (table (clutch-db-sql-source-table analysis-sql))
-         (seen (make-hash-table :test 'equal)))
+         (table (clutch-db-sql-source-table analysis-sql)))
     (and table
          (not (clutch-db-sql-has-top-level-row-limit-p analysis-sql))
          (clutch--row-identity-augmentable-sql-p analysis-sql table)
-         (cl-loop for name in (clutch-db-result-column-names columns)
-                  for key = (downcase name)
-                  if (gethash key seen)
-                  return nil
-                  else do (puthash key t seen)
-                  finally return t))))
+         (clutch--unique-result-labels-p columns))))
 
 ;;;; Query execution engine
 

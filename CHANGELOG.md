@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `#` and `M->` can count and reach the last page of a JOIN whose output columns have distinct, nonempty names.
+
 ## 0.8.2 - 2026-11-28
 
 ### Changed
