@@ -1427,6 +1427,24 @@ change table.  XTDB's ERASE removes rows with their history."
             "\\|\\bVERSIONS" gap "BETWEEN\\b"))
   "Regexp matching a clause that reads a table as of another time.")
 
+(defun clutch-db-sql--contains-code-p (sql regexp)
+  "Return non-nil when REGEXP matches in SQL code at any nesting depth."
+  (let ((positions (clutch-db-sql-code-match-positions sql 0 nil regexp)))
+    (unless (zerop (hash-table-count positions))
+      (clutch-db-sql-scan-code
+       sql 0 nil (lambda (pos _char _depth) (gethash pos positions))
+       nil positions))))
+
+(defconst clutch-db-sql--row-lock-regexp
+  (let ((gap (concat clutch-db-sql--keyword-gap-regexp "+")))
+    (concat "\\bFOR" gap "\\(?:NO" gap "KEY" gap "UPDATE\\|KEY" gap "SHARE\\|UPDATE\\|SHARE\\)\\b"
+            "\\|\\bLOCK" gap "IN" gap "SHARE" gap "MODE\\b"))
+  "Explicit row-locking clauses that a count or last-page scan would replay.")
+
+(defun clutch-db-sql-locks-rows-p (sql)
+  "Return non-nil if SQL explicitly locks selected rows."
+  (clutch-db-sql--contains-code-p sql clutch-db-sql--row-lock-regexp))
+
 (defun clutch-db-sql-reads-table-history-p (sql)
   "Return non-nil when SQL is a query of a table as of another time.
 That is a temporal clause, as in FOR SYSTEM_TIME ALL of SQL:2011, SQL
@@ -1436,12 +1454,7 @@ past version, which an edit by key would not reach.  The clause must
 start in code, not in a literal, a quoted identifier or a comment, and
 comments between its keywords count as blanks."
   (or (clutch-db-sql-starts-with-keyword-p sql '("SETTING"))
-      (let ((positions (clutch-db-sql-code-match-positions
-                        sql 0 nil clutch-db-sql--table-history-regexp)))
-        (unless (zerop (hash-table-count positions))
-          (clutch-db-sql-scan-code
-           sql 0 nil (lambda (pos _char _depth) (gethash pos positions))
-           nil positions)))))
+      (clutch-db-sql--contains-code-p sql clutch-db-sql--table-history-regexp)))
 
 (defun clutch-db-sql-schema-affecting-p (sql)
   "Return non-nil if SQL is likely to invalidate cached schema."

@@ -46,7 +46,7 @@ For MySQL, PostgreSQL, MongoDB, Redis, or JDBC, see [Installation Details](#inst
 ## Key Capabilities
 
 - **In-buffer query execution:** Run a region, statement, or script without leaving your SQL buffer. Supported backends (MySQL, PostgreSQL, JDBC) run queries asynchronously so Emacs stays responsive, with running/finished markers in the fringe or terminal margin.
-- **Interactive result grid:** Page through results, scroll horizontally by column, filter the current page (`/`), sort (`s`), open vertical record views (`RET`), and inspect JSON, XML, or BLOB values (`v`, or optional child-frame previews).
+- **Interactive result grid:** Page through results or jump to the last page (`M->`), scroll horizontally by column, filter the current page (`/`), sort (`s`), open vertical record views (`RET`), and inspect JSON, XML, or BLOB values (`v`, or optional child-frame previews).
 - **Staged SQL row editing:** Stage inserts, cell edits, and deletes locally, inspect the generated SQL before sending, and submit inside a transaction or savepoint. Edits are allowed only when Clutch can identify a stable source row (see [row-editing boundaries](docs/user-guide.md#row-editing-boundaries)).
 - **Completion and object browsing:** Complete tables, schemas, and columns (including subqueries and aliases), jump to definitions and DDL (`C-c C-j` / `C-c C-d` / `C-c C-o`), follow foreign keys, and compare table definitions across connections in Ediff ([object workflow](docs/interactive-client.md#compare-table-definitions)).
 - **ER view and manual relations:** Inspect incoming and outgoing foreign keys in an interactive table overview, and record extra relations in a Git-friendly JSON file ([ER guide](docs/interactive-client.md#er-view-clutch-er-mode-key-bindings)).
