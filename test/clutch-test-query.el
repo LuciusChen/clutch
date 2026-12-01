@@ -3539,6 +3539,97 @@ there, and the result keeps its rows and its unknown total."
       (when (buffer-live-p result-buf) (kill-buffer result-buf))
       (when (buffer-live-p console) (kill-buffer console)))))
 
+(ert-deftest clutch-test-mysql-hash-comment-limit-pagination-workflow ()
+  "MySQL # comment mentioning LIMIT must paginate consistently across open, N, M->, and export."
+  (let* ((mysql-conn (make-clutch-test-conn :backend 'mysql :params '(:driver mysql)))
+         (clutch--running-queries (make-hash-table :test 'eq))
+         (clutch-db--foreground-connections (make-hash-table :test 'eq))
+         (sql "SELECT id FROM page_probe # LIMIT is intentionally absent\nORDER BY id")
+         (all-rows '((1) (2) (3) (4) (5) (6) (7)))
+         (clutch-result-max-rows 2)
+         (console (generate-new-buffer " *clutch-mysql-hash-console*"))
+         (result-buf nil)
+         sent-sqls)
+    (unwind-protect
+        (cl-letf (((symbol-function 'clutch--connection-alive-p) (lambda (_) t))
+                  ((symbol-function 'clutch--ensure-connection) #'ignore)
+                  ((symbol-function 'clutch-db-live-p) (lambda (_) t))
+                  ((symbol-function 'clutch-db-row-identity-candidates) (lambda (&rest _) nil))
+                  ((symbol-function 'clutch--load-fk-info) #'ignore)
+                  ((symbol-function 'clutch-result--show-buffer) #'ignore)
+                  ((symbol-function 'clutch--refresh-display) #'ignore)
+                  ((symbol-function 'clutch--refresh-footer-line) #'ignore)
+                  ((symbol-function 'message) #'ignore)
+                  ((symbol-function 'clutch-db-query-async)
+                   (lambda (conn sent callback)
+                     (push sent sent-sqls)
+                     (let ((result
+                            (cond
+                             ((string-prefix-p "SELECT COUNT(*) FROM (" sent)
+                              (should (string-match-p
+                                       "# LIMIT is intentionally absent\n) AS _clutch_count\\'"
+                                       sent))
+                              (make-clutch-db-result
+                               :connection conn
+                               :columns '((:name "COUNT(*)" :type-category numeric))
+                               :rows (list (list (length all-rows)))))
+                             ((string-match "LIMIT \\([0-9]+\\) OFFSET \\([0-9]+\\)\\'" sent)
+                              (let* ((limit (string-to-number (match-string 1 sent)))
+                                     (offset (string-to-number (match-string 2 sent)))
+                                     (slice (seq-take (nthcdr offset all-rows) limit)))
+                                (make-clutch-db-result
+                                 :connection conn
+                                 :columns '((:name "id" :type-category numeric))
+                                 :rows slice)))
+                             (t
+                              ;; Unpaged execution returns every row, reproducing the bug.
+                              (make-clutch-db-result
+                               :connection conn
+                               :columns '((:name "id" :type-category numeric))
+                               :rows all-rows)))))
+                       (funcall callback result nil))
+                     t)))
+          (with-current-buffer console
+            (setq-local clutch-connection mysql-conn
+                        clutch--connection-params '(:driver mysql)
+                        clutch--conn-sql-product 'mysql)
+            (clutch--execute sql)
+            (clutch-test--await-queries)
+            (setq result-buf clutch--last-result-buffer))
+          (should (buffer-live-p result-buf))
+          (with-current-buffer result-buf
+            (should clutch--result-server-pageable)
+            (should (= clutch--page-current 0))
+            (should (equal clutch--result-rows '((1) (2))))
+            (should clutch--page-has-more)
+            (clutch-result-next-page)
+            (clutch-test--await-queries)
+            (should (= clutch--page-current 1))
+            (should (equal clutch--result-rows '((3) (4))))
+            (should clutch--page-has-more)
+            (clutch-result-last-page)
+            (clutch-test--await-queries)
+            (should (= clutch--page-total-rows 7))
+            (should (= clutch--page-current 3))
+            (should (= clutch--page-offset 5))
+            (should (equal clutch--result-rows '((6) (7))))
+            (should-not clutch--page-has-more)
+            ;; Export must also see that # LIMIT is a comment and request paged batches.
+            (let (export-page-size)
+              (cl-letf (((symbol-function 'clutch-result--read-query-batches)
+                         (lambda (_eff _query page-size _on-batch done &optional _stream)
+                           (setq export-page-size page-size)
+                           (funcall done nil))))
+                (clutch-result--map-export-batches #'ignore #'ignore))
+              (should (integerp export-page-size))))
+          (setq sent-sqls (nreverse sent-sqls))
+          (should (string-suffix-p "LIMIT 3 OFFSET 0" (nth 0 sent-sqls)))
+          (should (string-suffix-p "LIMIT 3 OFFSET 2" (nth 1 sent-sqls)))
+          (should (string-prefix-p "SELECT COUNT(*) FROM (" (nth 2 sent-sqls)))
+          (should (string-suffix-p "LIMIT 3 OFFSET 5" (nth 3 sent-sqls))))
+      (when (buffer-live-p result-buf) (kill-buffer result-buf))
+      (when (buffer-live-p console) (kill-buffer console)))))
+
 (ert-deftest clutch-test-async-execute-drops-outcome-of-killed-buffer ()
   "A statement finishing after its buffer is killed should only be reported."
   (let ((async-conn (make-clutch-test-conn)))

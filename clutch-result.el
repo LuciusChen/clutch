@@ -2713,7 +2713,9 @@ which needs a SELECT that does not write."
                (sql (caar statements)))
     (unless (and sql (null (cdr statements)))
       (user-error "A plan needs one statement"))
-    (when (and analyze (not (clutch-db-sql-pageable-query-p sql)))
+    (when (and analyze
+               (not (clutch-db-sql-pageable-query-p
+                     sql (clutch--buffer-sql-dialect))))
       (user-error "Measuring a plan runs the statement, so it needs a SELECT that does not write"))
     (clutch--ensure-connection)
     (when (and analyze
@@ -3938,7 +3940,9 @@ deliver decoded rows from one execution when no grid sort is pending."
            effective-sql query
            (and clutch--base-query
                 (or clutch--order-by
-                    (not (clutch-db-sql-has-top-level-row-limit-p effective-sql)))
+                    (not (clutch-db-sql-has-top-level-row-limit-p
+                          effective-sql
+                          (clutch-db-connection-sql-dialect clutch-connection))))
                 page-size)
            #'emit done
            (and stream (not clutch--order-by) 'rows)))))))
@@ -4287,7 +4291,8 @@ stops it.  Replace the destination only after the whole export succeeds."
                             (buffer-substring-no-properties qb qe) qb))
                (sql (caar statements)))
     (unless (and sql (null (cdr statements))
-                 (clutch-db-sql-pageable-query-p sql))
+                 (clutch-db-sql-pageable-query-p
+                  sql (clutch--buffer-sql-dialect)))
       (user-error "Export requires one SELECT without a data-changing clause"))
     (clutch--ensure-connection)
     (unless (clutch-db-sql-surface-p clutch-connection clutch--connection-params)
@@ -4323,7 +4328,9 @@ stops it.  Replace the destination only after the whole export succeeds."
          (let (export-columns)
            (clutch-result--read-query-batches
             sql sql
-            (unless (clutch-db-sql-has-top-level-row-limit-p sql) page-size)
+            (unless (clutch-db-sql-has-top-level-row-limit-p
+                     sql (clutch-db-connection-sql-dialect clutch-connection))
+              page-size)
             (lambda (rows columns)
               ;; Keep the first page's layout: Oracle appends RN on later pages.
               (unless export-columns

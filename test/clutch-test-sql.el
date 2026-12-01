@@ -417,10 +417,34 @@ controls liveness and defaults to t."
              "SELECT id, q'[don't]' FROM items FOR UPDATE" oracle))
     (should-not (clutch-db-sql-has-top-level-row-limit-p
                  "SELECT id, 'don\\'t LIMIT 1' FROM items" mysql))
+    (should-not (clutch-db-sql-has-top-level-row-limit-p
+                 "SELECT id FROM page_probe # LIMIT is intentionally absent\nORDER BY id"
+                 mysql))
     (should (clutch-db-sql-has-top-level-row-limit-p
              "SELECT id FROM items WHERE note = 'abc\\' LIMIT 1" mysql-nbe))
     (should-not (clutch-db-sql-has-top-level-row-limit-p
-                 "SELECT id, q'[don't LIMIT 1]' FROM items" oracle))))
+                 "SELECT id, q'[don't LIMIT 1]' FROM items" oracle))
+    (should (equal (clutch-db-sql-strip-top-level-order-by
+                    "SELECT q'[don't ORDER BY data]' AS txt FROM dual"
+                    oracle)
+                   "SELECT q'[don't ORDER BY data]' AS txt FROM dual"))
+    (should (equal (clutch-db-sql-strip-top-level-order-by
+                    "SELECT q'[don't ORDER BY data]' AS txt FROM dual ORDER BY 1"
+                    oracle)
+                   "SELECT q'[don't ORDER BY data]' AS txt FROM dual"))
+    (should (equal (clutch-db-sql-strip-top-level-order-by
+                    "SELECT id FROM page_probe # ORDER BY fake\nORDER BY id"
+                    mysql)
+                   "SELECT id FROM page_probe # ORDER BY fake\n"))
+    (should (clutch-db-sql-pageable-query-p
+             "# leading comment\nSELECT id FROM page_probe" mysql))
+    (should (clutch-db-sql-pageable-query-p
+             "SELECT id FROM page_probe # INTO comment\nORDER BY id" mysql))
+    (should (clutch-db-sql-pageable-query-p
+             "SELECT q'[don't INTO x]' AS txt FROM dual" oracle))
+    (should (clutch-db-sql-pageable-query-p
+             "WITH c AS (SELECT q'[don't ) DELETE]' AS s FROM dual) SELECT * FROM c"
+             oracle))))
 
 (ert-deftest clutch-test-cte-definitions-and-source-chain ()
   "CTE definitions and the chain to their table should follow SQL scoping."

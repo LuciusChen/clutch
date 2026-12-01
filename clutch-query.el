@@ -1317,12 +1317,15 @@ and signal `clutch-query-interrupted'."
                         (and prepare-result-p
                              (append result-context
                                      (clutch-db-query-result-context connection sql))))
+                       (dialect
+                        (and prepare-result-p
+                             (clutch-db-connection-sql-dialect connection)))
                        (base (or (plist-get result-context :base-query) sql))
                        (filter (plist-get result-context :where-filter))
                        (row-identity-prep
                         (and prepare-result-p
                              (or (plist-get result-context :row-identity-prep)
-                                 (and (clutch-db-sql-pageable-query-p base)
+                                 (and (clutch-db-sql-pageable-query-p base dialect)
                                       (clutch--prepare-row-identity-query
                                        connection base)))))
                        (prepared-sql (plist-get row-identity-prep :sql))
@@ -1335,12 +1338,12 @@ and signal `clutch-query-interrupted'."
                         (and prepare-result-p
                              (if (plist-member result-context :server-pageable)
                                  (plist-get result-context :server-pageable)
-                               (let ((dialect (clutch-db-connection-sql-dialect connection)))
-                                 (and (clutch-db-sql-pageable-query-p identity-sql)
-                                      (not (clutch-db-sql-has-top-level-row-limit-p
-                                            identity-sql dialect))
-                                      (not (clutch-db-sql-locks-rows-p
-                                            identity-sql dialect)))))))
+                               (and (clutch-db-sql-pageable-query-p
+                                     identity-sql dialect)
+                                    (not (clutch-db-sql-has-top-level-row-limit-p
+                                          identity-sql dialect))
+                                    (not (clutch-db-sql-locks-rows-p
+                                          identity-sql dialect))))))
                        (execution-sql
                         (if server-pageable
                             (clutch-db-build-paged-sql

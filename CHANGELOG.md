@@ -5,7 +5,7 @@
 ### Fixed
 
 - `M->` can reach the last page of a JOIN even when two columns have the same name, including from an Oracle console through initial display, paging, and `#`. Row-locking SELECTs run verbatim without automatic pagination, server-side rewrites, counts, exports, or measured plans, respecting each dialect's quoting, comments (including MySQL `#` comments), and live MySQL `NO_BACKSLASH_ESCAPES` mode.
-- `M->` confirms discarding staged edits before starting an asynchronous count or scan, and queries with empty result column labels stay off derived-table rewrites. `WITH` splitting for counts and filters respects the connection's SQL dialect.
+- `M->` confirms discarding staged edits before starting an asynchronous count or scan, and queries with empty result column labels stay off derived-table rewrites. Paging, `WITH` splitting, counts, filters, exports, and `ORDER BY` stripping respect the connection's SQL dialect.
 
 ## 0.8.2 - 2026-11-28
 
