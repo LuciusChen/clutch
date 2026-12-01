@@ -636,15 +636,26 @@ DIALECT supplies lexical rules for literals and comments."
   "Return non-nil when a comment precedes SQL's top-level FROM under DIALECT.
 Hidden identity columns are appended to the select list's text, where a
 trailing line comment would swallow them, and a comment or optimizer hint
-hides a sole * from `clutch--row-identity-bare-star-select-p'.  Quoted text
-that only looks like a comment counts too, which merely skips the rewrite."
-  (when-let* ((from-pos (clutch-db-sql-find-top-level-clause
-                         sql "FROM" nil dialect)))
-    (string-match-p
-     (concat "--\\|/\\*"
-             (when (plist-get dialect :hash-comments) "\\|#")
-             (when (plist-get dialect :cql) "\\|//"))
-     (substring sql 0 from-pos))))
+hides a sole * from `clutch--row-identity-bare-star-select-p'.  String
+literals and quoted identifiers are skipped via DIALECT's lexical rules,
+so characters such as `#' or `--' inside quotes do not disable editing."
+  (cl-flet ((has-comment-p (rules)
+              (when-let* ((from-pos (clutch-db-sql-find-top-level-clause
+                                     sql "FROM" nil rules)))
+                (let ((pos 0)
+                      found)
+                  (while (and (not found) (< pos from-pos))
+                    (if-let* ((skip (clutch-db-sql-skip-literal-or-comment
+                                     sql pos t rules)))
+                        (if (memq (aref sql pos) '(?- ?/ ?#))
+                            (setq found t)
+                          (setq pos skip))
+                      (cl-incf pos)))
+                  found))))
+    (or (has-comment-p dialect)
+        (and (plist-get dialect :backslash-escapes-optional)
+             (has-comment-p
+              (plist-put (copy-sequence dialect) :backslash-escapes nil))))))
 
 (defun clutch--row-identity-source-qualifiers (sql from-pos &optional dialect)
   "Return exposed names of the single FROM relation in SQL at FROM-POS.

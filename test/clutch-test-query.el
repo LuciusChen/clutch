@@ -3627,34 +3627,59 @@ there, and the result keeps its rows and its unknown total."
           (should (string-suffix-p "LIMIT 3 OFFSET 2" (nth 1 sent-sqls)))
           (should (string-prefix-p "SELECT COUNT(*) FROM (" (nth 2 sent-sqls)))
           (should (string-suffix-p "LIMIT 3 OFFSET 5" (nth 3 sent-sqls)))
-          ;; A MySQL # comment before FROM must not have hidden keys spliced onto
-          ;; the comment line (which would swallow FROM page_probe).
+          ;; Pair real MySQL # comments before FROM (must skip hidden keys so
+          ;; FROM stays intact) with a '#' string literal (must keep hidden keys
+          ;; so non-PK columns remain editable).
           (let ((comment-before-from
                  "SELECT 1 AS marker # loaded into the report\nFROM page_probe")
+                (literal-hash
+                 "SELECT title, CONCAT('#', id) AS ticket FROM tickets ORDER BY id")
                 (clutch--row-identity-cache (make-hash-table :test 'eq))
                 (clutch-result-max-rows 10)
-                comment-sent)
+                sent-pair)
             (cl-letf (((symbol-function 'clutch-db-row-identity-candidates)
                        (lambda (_conn table &rest _)
-                         (should (equal table "page_probe"))
+                         (should (member table '("page_probe" "tickets")))
                          (list (list :kind 'primary-key :name "PRIMARY" :columns '("id")))))
                       ((symbol-function 'clutch-db-query-async)
                        (lambda (conn sent callback)
-                         (setq comment-sent sent)
+                         (push sent sent-pair)
                          (funcall callback
-                                  (make-clutch-db-result
-                                   :connection conn
-                                   :columns '((:name "marker" :type-category numeric))
-                                   :rows '((1) (1) (1)))
+                                  (if (string-search "FROM tickets" sent)
+                                      (make-clutch-db-result
+                                       :connection conn
+                                       :columns '((:name "title" :type-category text)
+                                                  (:name "ticket" :type-category text)
+                                                  (:name "clutch__rid_0" :type-category numeric))
+                                       :rows '(("Bug" "#41" 41) ("Fix" "#42" 42)))
+                                    (make-clutch-db-result
+                                     :connection conn
+                                     :columns '((:name "marker" :type-category numeric))
+                                     :rows '((1) (1) (1))))
                                   nil)
                          t)))
               (with-current-buffer console
                 (clutch--execute comment-before-from)
-                (clutch-test--await-queries)))
-            (should (equal comment-sent
-                           (concat comment-before-from " LIMIT 11 OFFSET 0")))
-            (with-current-buffer result-buf
-              (should (equal clutch--result-rows '((1) (1) (1)))))))
+                (clutch-test--await-queries))
+              (should (equal (car sent-pair)
+                             (concat comment-before-from " LIMIT 11 OFFSET 0")))
+              (with-current-buffer result-buf
+                (should (equal clutch--result-rows '((1) (1) (1)))))
+              (with-current-buffer console
+                (clutch--execute literal-hash)
+                (clutch-test--await-queries))
+              (should (string-match-p
+                       "AS \"clutch__rid_0\" FROM tickets ORDER BY id\n? LIMIT 11 OFFSET 0\\'"
+                       (car sent-pair)))
+              (with-current-buffer result-buf
+                (should clutch--row-identity)
+                (should (equal (plist-get clutch--row-identity :indices) '(2)))
+                (should (equal (clutch--column-names-for-indices
+                                (clutch--visible-columns))
+                               '("title" "ticket")))
+                (should (equal (plist-get (nth 0 clutch--result-column-defs)
+                                          :source-column)
+                               "title"))))))
       (when (buffer-live-p result-buf) (kill-buffer result-buf))
       (when (buffer-live-p console) (kill-buffer console)))))
 

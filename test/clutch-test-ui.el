@@ -1296,17 +1296,26 @@ a sole * that Oracle rejects next to other columns (ORA-00923)."
                           mysql-conn
                           "SELECT id FROM page_probe WHERE id > 0 # comment after FROM")
                          :augmented))
+      ;; String literals and quoted identifiers containing `#' or `--' are not
+      ;; comments and must keep hidden-key augmentation (editable results).
+      (dolist (sql '("SELECT title, CONCAT('#', id) AS ticket FROM tickets ORDER BY id"
+                     "SELECT title, `col#1`, 'don\\'t #' AS note FROM tickets"
+                     "SELECT title, '--not a comment' FROM tickets"))
+        (let ((prep (clutch--prepare-row-identity-query mysql-conn sql)))
+          (should (plist-get prep :augmented))
+          (should (string-search "\"id\" AS \"clutch__rid_0\" FROM tickets"
+                                 (plist-get prep :sql)))))
       (should (plist-get (clutch--prepare-row-identity-query
                           pg-conn
                           "SELECT a # b FROM page_probe")
                          :augmented))
       (let ((prep (clutch--prepare-row-identity-query
                    oracle-conn
-                   "SELECT q'[don't FROM fake]' AS txt FROM page_probe")))
+                   "SELECT q'[don't -- FROM fake]' AS txt FROM page_probe")))
         (should (equal (plist-get prep :table) "page_probe"))
         (should (plist-get prep :augmented))
-        (should (equal (plist-get prep :sql)
-                       "SELECT q'[don't FROM fake]' AS txt, \"id\" AS \"clutch__rid_0\" FROM page_probe"))))))
+        (should (equal (string-trim-right (plist-get prep :sql))
+                       "SELECT q'[don't -- FROM fake]' AS txt, \"id\" AS \"clutch__rid_0\" FROM page_probe"))))))
 
 (ert-deftest clutch-test-row-identity-prep-records-metadata-errors ()
   "Row identity preparation should keep metadata errors visible."
