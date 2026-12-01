@@ -3626,7 +3626,35 @@ there, and the result keeps its rows and its unknown total."
           (should (string-suffix-p "LIMIT 3 OFFSET 0" (nth 0 sent-sqls)))
           (should (string-suffix-p "LIMIT 3 OFFSET 2" (nth 1 sent-sqls)))
           (should (string-prefix-p "SELECT COUNT(*) FROM (" (nth 2 sent-sqls)))
-          (should (string-suffix-p "LIMIT 3 OFFSET 5" (nth 3 sent-sqls))))
+          (should (string-suffix-p "LIMIT 3 OFFSET 5" (nth 3 sent-sqls)))
+          ;; A MySQL # comment before FROM must not have hidden keys spliced onto
+          ;; the comment line (which would swallow FROM page_probe).
+          (let ((comment-before-from
+                 "SELECT 1 AS marker # loaded into the report\nFROM page_probe")
+                (clutch--row-identity-cache (make-hash-table :test 'eq))
+                (clutch-result-max-rows 10)
+                comment-sent)
+            (cl-letf (((symbol-function 'clutch-db-row-identity-candidates)
+                       (lambda (_conn table &rest _)
+                         (should (equal table "page_probe"))
+                         (list (list :kind 'primary-key :name "PRIMARY" :columns '("id")))))
+                      ((symbol-function 'clutch-db-query-async)
+                       (lambda (conn sent callback)
+                         (setq comment-sent sent)
+                         (funcall callback
+                                  (make-clutch-db-result
+                                   :connection conn
+                                   :columns '((:name "marker" :type-category numeric))
+                                   :rows '((1) (1) (1)))
+                                  nil)
+                         t)))
+              (with-current-buffer console
+                (clutch--execute comment-before-from)
+                (clutch-test--await-queries)))
+            (should (equal comment-sent
+                           (concat comment-before-from " LIMIT 11 OFFSET 0")))
+            (with-current-buffer result-buf
+              (should (equal clutch--result-rows '((1) (1) (1)))))))
       (when (buffer-live-p result-buf) (kill-buffer result-buf))
       (when (buffer-live-p console) (kill-buffer console)))))
 

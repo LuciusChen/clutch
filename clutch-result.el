@@ -772,15 +772,17 @@ SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
                             (equal clutch--last-query sql))))
          (params clutch--connection-params)
          (product clutch--conn-sql-product)
+         (dialect (clutch-db-connection-sql-dialect connection))
          (analysis-sql (clutch-db-sql-normalize
-                        (or (plist-get result-context :base-query) sql)))
+                        (or (plist-get result-context :base-query) sql)
+                        dialect))
          (raw-columns (clutch-db-result-columns result))
          (prepared-source-table (plist-get row-identity-prep :table))
          (source-table
           (or (plist-get result-context :source-table)
               (and (or (plist-get row-identity-prep :cte)
                        (clutch--row-identity-augmentable-sql-p
-                        analysis-sql prepared-source-table))
+                        analysis-sql prepared-source-table dialect))
                    prepared-source-table)))
          (page (if server-pageable
                    (clutch-result--split-page-lookahead-rows
@@ -807,8 +809,7 @@ SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
       (when (and server-pageable (not (plist-member result-context :server-rewritable)))
         (setq-local clutch--result-server-rewritable
                     (clutch--server-rewritable-result-p
-                     sql clutch--result-column-defs
-                     (clutch-db-connection-sql-dialect connection))))
+                     sql clutch--result-column-defs dialect)))
       ;; A server-side filter result restores the query it filters.
       (when (plist-member result-context :where-filter)
         (setq-local clutch--base-query (plist-get result-context :base-query)
@@ -829,8 +830,7 @@ SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
       (with-current-buffer buf
         (clutch--refresh-display)))
     (when-let* ((text (or (plist-get result-context :success-message)
-                         (when (plist-get (clutch-db-connection-sql-dialect connection)
-                                          :cql)
+                         (when (plist-get dialect :cql)
                            (car (clutch-db-result-messages result))))))
       (message "%s" text))
     buf))

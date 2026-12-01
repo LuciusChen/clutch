@@ -2394,7 +2394,9 @@ one, it is the relation of SQL, the result's query, when that is a
 simple query of the table, compared as CONN reads names; else the
 table, quoted and qualified as KEY records it."
   (or (plist-get clutch--row-identity :source-token)
-      (when-let* ((token (and sql (clutch-db-sql-simple-source-token sql)))
+      (when-let* ((token (and sql
+                              (clutch-db-sql-simple-source-token
+                               sql (clutch-db-connection-sql-dialect conn))))
                   ((equal (clutch--table-key-name key)
                           (clutch-db--source-table-name conn token))))
         token)
