@@ -2016,18 +2016,26 @@ Retire the connection if a foreground fetch is in progress."
 
 (defun clutch-jdbc--build-oracle-paged-sql (conn base offset page-size order-by)
   "Build Oracle ROWNUM-based pagination SQL for CONN.
-BASE is the unpaginated SQL, and PAGE-SIZE bounds each page.
+BASE is the unpaginated SQL, OFFSET is the zero-based row offset,
+PAGE-SIZE bounds each page, and ORDER-BY is an optional sort pair.
 Compatible with all Oracle versions (9i+).  Page N (OFFSET>0) adds
-an rn column as a side effect."
-  (let ((inner (if order-by
-                   (format "%s ORDER BY %s %s" base
-                           (clutch-db-escape-identifier conn (car order-by))
-                           (cdr order-by))
-                 base)))
-    (if (= offset 0)
-        (format "SELECT * FROM (%s) WHERE ROWNUM <= %d" inner page-size)
-      (format "SELECT * FROM (SELECT t.*, ROWNUM rn FROM (%s) t WHERE ROWNUM <= %d) WHERE rn > %d"
-              inner (+ offset page-size) offset))))
+an rn column as a side effect.  A leading WITH clause stays in front,
+since Oracle rejects WITH inside an inline view."
+  (pcase-let* ((`(,with . ,main) (clutch-db-sql-split-with-clause base))
+               (inner (if order-by
+                          (format "%s ORDER BY %s %s" main
+                                  (clutch-db-escape-identifier conn (car order-by))
+                                  (cdr order-by))
+                        main)))
+    (concat with
+            (if (= offset 0)
+                (format "SELECT * FROM (%s) WHERE ROWNUM <= %d" inner page-size)
+              (format "SELECT * FROM (SELECT t.*, ROWNUM rn FROM (%s) t WHERE ROWNUM <= %d) WHERE rn > %d"
+                      inner (+ offset page-size) offset)))))
+
+(cl-defmethod clutch-db-paged-sql-requires-unique-labels-p ((conn clutch-jdbc-conn))
+  "Return non-nil for Oracle JDBC CONN, whose ROWNUM wrapper rejects duplicates."
+  (clutch-jdbc--oracle-conn-p conn))
 
 (cl-defmethod clutch-db-build-paged-sql ((conn clutch-jdbc-conn) base-sql
                                          page-num page-size

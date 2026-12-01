@@ -5991,6 +5991,16 @@ Listing them should send no catalog query."
                9 10 70 ("OFFSET 70 ROWS" "FETCH NEXT 10 ROWS ONLY") nil)
               ("oracle explicit offset" (:driver oracle) "SELECT * FROM t"
                9 10 70 ("ROWNUM <= 80" "rn > 70") nil)
+              ("oracle CTE page 0" (:driver oracle)
+               "WITH c AS (SELECT 1 id FROM dual) SELECT * FROM c"
+               0 10 nil
+               ("\\`WITH c AS (SELECT 1 id FROM dual) SELECT \\* FROM (SELECT \\* FROM c) WHERE ROWNUM <= 10\\'")
+               ("FROM (WITH"))
+              ("oracle CTE explicit offset" (:driver oracle)
+               "WITH c AS (SELECT 1 id FROM dual) SELECT * FROM c"
+               9 10 70
+               ("\\`WITH c AS (SELECT 1 id FROM dual) SELECT \\* FROM (SELECT t\\.\\*, ROWNUM rn FROM (SELECT \\* FROM c) t WHERE ROWNUM <= 80) WHERE rn > 70\\'")
+               ("FROM (WITH"))
               ("sqlserver preserves ORDER BY" (:driver sqlserver)
                "SELECT * FROM t ORDER BY created_at DESC" 0 10 nil
                ("ORDER BY created_at DESC"
@@ -6025,7 +6035,13 @@ Listing them should send no catalog query."
         (dolist (pattern matches)
           (should (string-match-p pattern sql)))
         (dolist (pattern not-matches)
-          (should-not (string-match-p pattern sql))))))))
+          (should-not (string-match-p pattern sql)))))))
+  (should (clutch-db-paged-sql-requires-unique-labels-p
+           (make-clutch-jdbc-conn :params '(:driver oracle))))
+  (should-not (clutch-db-paged-sql-requires-unique-labels-p
+               (make-clutch-jdbc-conn :params '(:driver sqlserver))))
+  (should-not (clutch-db-paged-sql-requires-unique-labels-p
+               (make-clutch-jdbc-conn :params '(:url "jdbc:duckdb:/tmp/test.duckdb")))))
 
 (ert-deftest clutch-db-test-jdbc-paged-sql-sees-a-multi-line-order-by-in-sql-mode ()
   "Paging from a SQL buffer must find an ORDER BY split across lines.

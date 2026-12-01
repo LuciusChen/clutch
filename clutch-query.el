@@ -859,7 +859,9 @@ key would change the current row instead of the one shown."
                               (clutch-db--source-table-catalog conn source-token)))
          candidates
          identity-error)
-    (when (and table (not (clutch-db-sql-reads-table-history-p analysis-sql)))
+    (when (and table
+               (not (clutch-db-sql-reads-table-history-p
+                     analysis-sql (clutch-db-connection-sql-dialect conn))))
       (let* ((start (float-time))
              (cached (clutch--cached-row-identity
                       conn table source-schema source-catalog)))
@@ -1046,24 +1048,27 @@ same-named projection with Clutch's hidden values."
 ;;;; SQL pagination helpers
 
 (defun clutch--unique-result-labels-p (columns)
-  "Return non-nil if the user-projected COLUMNS have distinct labels."
+  "Return non-nil if the user-projected COLUMNS have distinct nonempty labels."
   (let* ((projected (cl-remove-if (lambda (col) (plist-get col :hidden)) columns))
          (seen (make-hash-table :test 'equal)))
     (cl-loop for name in (clutch-db-result-column-names projected)
+             when (string-empty-p name) return nil
              for key = (downcase name)
              never (gethash key seen)
              do (puthash key t seen))))
 
-(defun clutch--server-rewritable-result-p (sql columns)
+(defun clutch--server-rewritable-result-p (sql columns &optional dialect)
   "Return non-nil when SQL result COLUMNS allow server sorting and filtering.
 The check is intentionally conservative: the SQL must be a simple single-table
-SELECT without its own row limit, and the actual result labels must be
-unique.  After a WITH clause, the main statement is checked, so a CTE may be
-its table.  Arbitrary query results are displayed as result sets instead."
+SELECT without its own row limit or explicit row-locking clause under DIALECT,
+and the actual result labels must be unique and nonempty.  After a WITH clause,
+the main statement is checked, so a CTE may be its table.  Arbitrary query
+results are displayed as result sets instead."
   (let* ((analysis-sql (cdr (clutch-db-sql-split-with-clause sql)))
          (table (clutch-db-sql-source-table analysis-sql)))
     (and table
          (not (clutch-db-sql-has-top-level-row-limit-p analysis-sql))
+         (not (clutch-db-sql-locks-rows-p analysis-sql dialect))
          (clutch--row-identity-augmentable-sql-p analysis-sql table)
          (clutch--unique-result-labels-p columns))))
 
@@ -1294,7 +1299,10 @@ and signal `clutch-query-interrupted'."
                              (if (plist-member result-context :server-pageable)
                                  (plist-get result-context :server-pageable)
                                (and (clutch-db-sql-pageable-query-p identity-sql)
-                                    (not (clutch-db-sql-has-top-level-row-limit-p identity-sql))))))
+                                    (not (clutch-db-sql-has-top-level-row-limit-p identity-sql))
+                                    (not (clutch-db-sql-locks-rows-p
+                                          identity-sql
+                                          (clutch-db-connection-sql-dialect connection)))))))
                        (execution-sql
                         (if server-pageable
                             (clutch-db-build-paged-sql

@@ -382,6 +382,28 @@ controls liveness and defaults to t."
         (dolist (sql rejected)
           (should-not (funcall predicate sql)))))))
 
+(ert-deftest clutch-test-dialect-aware-code-classifiers ()
+  "Row-lock and table-history classifiers should respect dialect quoting rules."
+  (let ((pg (clutch-db-sql-dialect 'postgres))
+        (mysql (clutch-db-sql-dialect 'mysql))
+        (oracle (clutch-db-sql-dialect 'oracle)))
+    (should-not (clutch-db-sql-locks-rows-p
+                 "SELECT id, $$note for update $$ AS note FROM items" pg))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id, $$note$$ AS note FROM items FOR UPDATE" pg))
+    (should-not (clutch-db-sql-reads-table-history-p
+                 "SELECT id, $$ as of timestamp $$ AS note FROM items" pg))
+    (should-not (clutch-db-sql-locks-rows-p
+                 "SELECT id FROM items # check for update" mysql))
+    (should-not (clutch-db-sql-locks-rows-p
+                 "SELECT id, 'don\\'t for update' FROM items" mysql))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id, 'don\\'t' FROM items FOR UPDATE" mysql))
+    (should-not (clutch-db-sql-locks-rows-p
+                 "SELECT id, q'[don't for update]' FROM items" oracle))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id, q'[don't]' FROM items FOR UPDATE" oracle))))
+
 (ert-deftest clutch-test-cte-definitions-and-source-chain ()
   "CTE definitions and the chain to their table should follow SQL scoping."
   (let ((sql "WITH c (k, \"V\") AS MATERIALIZED (SELECT id, name FROM t) /* next */, d AS (SELECT * FROM c) SELECT * FROM d"))
@@ -1260,7 +1282,13 @@ Keywords inside a function body are literal text, not clauses."
                       expected)))))
     (should-not (clutch--server-rewritable-result-p
                  "WITH x AS (SELECT id, name FROM t) SELECT id, name AS id FROM x"
-                 '((:name "id") (:name "id"))))))
+                 '((:name "id") (:name "id"))))
+    (should-not (clutch--server-rewritable-result-p
+                 "SELECT id, id + 1 FROM t"
+                 '((:name "id") (:name ""))))
+    (should-not (clutch--server-rewritable-result-p
+                 "SELECT id, name FROM t FOR UPDATE"
+                 columns))))
 
 (ert-deftest clutch-test-count-filtered-ordered-query-strips-inner-order-by ()
   "COUNT over filtered SQL should not keep an invalid inner ORDER BY."

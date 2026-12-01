@@ -1427,13 +1427,15 @@ change table.  XTDB's ERASE removes rows with their history."
             "\\|\\bVERSIONS" gap "BETWEEN\\b"))
   "Regexp matching a clause that reads a table as of another time.")
 
-(defun clutch-db-sql--contains-code-p (sql regexp)
-  "Return non-nil when REGEXP matches in SQL code at any nesting depth."
+(defun clutch-db-sql--contains-code-p (sql regexp &optional dialect)
+  "Return non-nil when REGEXP matches in SQL code at any nesting depth.
+DIALECT is a `clutch-db-sql-dialect' plist deciding where literals and
+comments end."
   (let ((positions (clutch-db-sql-code-match-positions sql 0 nil regexp)))
     (unless (zerop (hash-table-count positions))
       (clutch-db-sql-scan-code
        sql 0 nil (lambda (pos _char _depth) (gethash pos positions))
-       nil positions))))
+       dialect positions))))
 
 (defconst clutch-db-sql--row-lock-regexp
   (let ((gap (concat clutch-db-sql--keyword-gap-regexp "+")))
@@ -1441,20 +1443,21 @@ change table.  XTDB's ERASE removes rows with their history."
             "\\|\\bLOCK" gap "IN" gap "SHARE" gap "MODE\\b"))
   "Explicit row-locking clauses that a count or last-page scan would replay.")
 
-(defun clutch-db-sql-locks-rows-p (sql)
-  "Return non-nil if SQL explicitly locks selected rows."
-  (clutch-db-sql--contains-code-p sql clutch-db-sql--row-lock-regexp))
+(defun clutch-db-sql-locks-rows-p (sql &optional dialect)
+  "Return non-nil if SQL explicitly locks selected rows under DIALECT."
+  (clutch-db-sql--contains-code-p sql clutch-db-sql--row-lock-regexp dialect))
 
-(defun clutch-db-sql-reads-table-history-p (sql)
+(defun clutch-db-sql-reads-table-history-p (sql &optional dialect)
   "Return non-nil when SQL is a query of a table as of another time.
 That is a temporal clause, as in FOR SYSTEM_TIME ALL of SQL:2011, SQL
 Server, MariaDB, DB2 and XTDB, or Oracle's AS OF TIMESTAMP, anywhere in
 SQL, or XTDB's SETTING before a query.  A row of such a result may be a
 past version, which an edit by key would not reach.  The clause must
-start in code, not in a literal, a quoted identifier or a comment, and
-comments between its keywords count as blanks."
+start in code, not in a literal, a quoted identifier or a comment under
+DIALECT, and comments between its keywords count as blanks."
   (or (clutch-db-sql-starts-with-keyword-p sql '("SETTING"))
-      (clutch-db-sql--contains-code-p sql clutch-db-sql--table-history-regexp)))
+      (clutch-db-sql--contains-code-p
+       sql clutch-db-sql--table-history-regexp dialect)))
 
 (defun clutch-db-sql-schema-affecting-p (sql)
   "Return non-nil if SQL is likely to invalidate cached schema."
@@ -2044,6 +2047,15 @@ when non-nil."
                                    (cdr order-by)))))
       (format "%s%s LIMIT %d OFFSET %d"
               sortable-sql (or order-clause "") page-size offset))))
+
+(cl-defgeneric clutch-db-paged-sql-requires-unique-labels-p (conn)
+  "Return non-nil when paged SQL for CONN wraps the query in a view.
+A view wrapper, such as Oracle's ROWNUM pagination at non-zero offsets,
+rejects duplicate column names.")
+
+(cl-defmethod clutch-db-paged-sql-requires-unique-labels-p ((_conn t))
+  "Return nil because LIMIT/OFFSET and OFFSET/FETCH do not wrap in a view."
+  nil)
 
 ;; SQL dialect
 
