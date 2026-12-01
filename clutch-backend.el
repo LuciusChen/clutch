@@ -347,9 +347,9 @@ derived table around SQL, is not commented out along with it."
         (concat trimmed "\n")
       trimmed)))
 
-(defun clutch-db-sql-normalize (sql)
-  "Return SQL trimmed for clause-aware analysis and rewrite."
-  (clutch-db-sql-trim-end (clutch-db-sql-strip-leading-comments sql)))
+(defun clutch-db-sql-normalize (sql &optional dialect)
+  "Return SQL trimmed for clause-aware analysis and rewrite under DIALECT."
+  (clutch-db-sql-trim-end (clutch-db-sql-strip-leading-comments sql dialect)))
 
 (defun clutch-db-sql-dialect (product)
   "Return the lexical rules for SQL PRODUCT as a plist.
@@ -368,13 +368,16 @@ PRODUCT is the `sql-mode' symbol registered by `clutch-backend-sql-product'."
     ('oracle '(:plsql t :oracle-quotes t))
     (_ nil)))
 
-(defun clutch-db-connection-sql-dialect (conn)
+(cl-defgeneric clutch-db-connection-sql-dialect (conn)
   "Return the `clutch-db-sql-dialect' rules for CONN, or nil.
 A backend registering explicit `:sql-dialect' rules wins; everything else
 derives its rules from the registered `sql-mode' product.  The override
 serves engines whose lexical rules have no product equivalent, such as
-ClickHouse and Snowflake, or differ from their product's, such as
-Redshift."
+ClickHouse and Snowflake, differ from their product's, such as Redshift,
+or change at runtime, such as MySQL's NO_BACKSLASH_ESCAPES mode.")
+
+(cl-defmethod clutch-db-connection-sql-dialect ((conn t))
+  "Return the registered `clutch-db-sql-dialect' rules for CONN, or nil."
   (when conn
     (let ((backend (clutch-db-backend-key conn)))
       (or (plist-get (clutch-backend-feature backend) :sql-dialect)
@@ -656,13 +659,14 @@ See `clutch-db-sql-scan-code' for FN and DIALECT."
             (cl-incf pos)))))
     result))
 
-(defun clutch-db-sql-matching-paren-position (sql open-pos)
-  "Return the matching close-paren position for OPEN-POS in SQL, or nil."
+(defun clutch-db-sql-matching-paren-position (sql open-pos &optional dialect)
+  "Return matching close-paren position for OPEN-POS in SQL under DIALECT.
+Return nil when OPEN-POS has no matching closing parenthesis."
   (clutch-db-sql-scan-code
    sql open-pos nil
    (lambda (pos _ch depth)
      (and (= depth 1) pos))
-   nil ")"))
+   dialect ")"))
 
 ;;;; SQL helpers (statement boundaries)
 
@@ -946,10 +950,10 @@ fragments matched with word boundaries; earlier patterns win a position."
                 sql start nil (format "\\b%s\\b" pattern))))
     positions))
 
-(defun clutch-db-sql--top-level-clause-match (sql start patterns)
+(defun clutch-db-sql--top-level-clause-match (sql start patterns &optional dialect)
   "Return (POS . PATTERN) for the first top-level PATTERNS match in SQL.
 START is the initial search offset.  PATTERNS are case-insensitive regex
-fragments matched with word boundaries."
+fragments matched with word boundaries under DIALECT."
   ;; Collect candidate positions in one pass per pattern, then walk the code
   ;; once.  Testing each pattern at every scanned position instead searches
   ;; the remainder of SQL per position, which is quadratic on long statements.
@@ -960,14 +964,14 @@ fragments matched with word boundaries."
        (lambda (pos _ch depth)
          (and (zerop depth)
               (cons pos (gethash pos positions))))
-       nil positions))))
+       dialect positions))))
 
-(defun clutch-db-sql-find-top-level-clause (sql pattern &optional start)
+(defun clutch-db-sql-find-top-level-clause (sql pattern &optional start dialect)
   "Return start position of top-level PATTERN in SQL, or nil.
-PATTERN is matched case-insensitively with word boundaries.
+PATTERN is matched case-insensitively with word boundaries under DIALECT.
 START defaults to 0."
   (car (clutch-db-sql--top-level-clause-match
-        sql (or start 0) (list pattern))))
+        sql (or start 0) (list pattern) dialect)))
 
 (defconst clutch-db-sql--keyword-gap-regexp
   (concat "\\(?:"
@@ -980,29 +984,29 @@ START defaults to 0."
           "\\)")
   "Regexp matching one blank between SQL keywords: a space or a comment.")
 
-(defun clutch-db-sql-has-top-level-row-limit-p (sql)
-  "Return non-nil when SQL has a top-level row-limit clause.
+(defun clutch-db-sql-has-top-level-row-limit-p (sql &optional dialect)
+  "Return non-nil when SQL has a top-level row-limit clause under DIALECT.
 Check TOP's SELECT modifier position and FETCH's FIRST/NEXT count syntax.
 Preserve the established LIMIT and OFFSET checks across dialects.
 Quoted text, comments and nested queries do not contribute clauses."
-  (let* ((gap clutch-db-sql--keyword-gap-regexp)
+  (let* ((masked (clutch-db-sql-mask-literal-or-comment sql dialect t))
          (pattern
-          (concat "\\b\\(?:LIMIT\\b\\|OFFSET\\b\\|FETCH" gap "+"
-                  "\\(?:FIRST\\|NEXT\\)" gap "+"
+          (concat "\\b\\(?:LIMIT\\b\\|OFFSET\\b\\|FETCH[ \t\r\n\f]+"
+                  "\\(?:FIRST\\|NEXT\\)[ \t\r\n\f]+"
                   "\\(?:[0-9]+\\b\\|ROWS?\\b\\|[?@$(:]\\)"
-                  "\\|SELECT" gap "+\\(?:\\(?:ALL\\|DISTINCT\\)" gap "+\\)?"
-                  "TOP\\b" gap "*\\(?:[0-9]+\\b\\|(\\)\\)"))
-         (positions (clutch-db-sql-code-match-positions sql 0 nil pattern)))
+                  "\\|SELECT[ \t\r\n\f]+\\(?:\\(?:ALL\\|DISTINCT\\)[ \t\r\n\f]+\\)?"
+                  "TOP\\b[ \t\r\n\f]*\\(?:[0-9]+\\b\\|(\\)\\)"))
+         (positions (clutch-db-sql-code-match-positions masked 0 nil pattern)))
     (unless (zerop (hash-table-count positions))
       (clutch-db-sql-scan-code
-       sql 0 nil
+       masked 0 nil
        (lambda (pos _char depth)
          (and (zerop depth) (gethash pos positions)))
-       nil positions))))
+       dialect positions))))
 
-(defun clutch-db-sql-starts-with-keyword-p (sql keywords)
-  "Return non-nil for SQL with one of KEYWORDS as the leading token."
-  (let ((trimmed (clutch-db-sql-strip-leading-comments sql)))
+(defun clutch-db-sql-starts-with-keyword-p (sql keywords &optional dialect)
+  "Return non-nil for SQL with one of KEYWORDS as leading token under DIALECT."
+  (let ((trimmed (clutch-db-sql-strip-leading-comments sql dialect)))
     (string-match-p (concat "\\`" (regexp-opt keywords) "\\b")
                     (upcase trimmed))))
 
@@ -1012,22 +1016,22 @@ Quoted text, comments and nested queries do not contribute clauses."
     (when (string-match "\\`\\([[:alpha:]]+\\)" trimmed)
       (upcase (match-string 1 trimmed)))))
 
-(defun clutch-db-sql--main-op-match (normalized)
-  "Return (POS . KEYWORD) for the main operation of NORMALIZED SQL, or nil."
+(defun clutch-db-sql--main-op-match (normalized &optional dialect)
+  "Return (POS . KEYWORD) for the main operation of NORMALIZED SQL under DIALECT."
   (clutch-db-sql--top-level-clause-match
-   normalized 0 '("UPDATE" "DELETE" "SELECT" "INSERT" "REPLACE" "MERGE")))
+   normalized 0 '("UPDATE" "DELETE" "SELECT" "INSERT" "REPLACE" "MERGE") dialect))
 
-(defun clutch-db-sql-main-op-keyword (sql)
-  "Return main top-level operation keyword for SQL, or nil."
-  (cdr (clutch-db-sql--main-op-match (clutch-db-sql-normalize sql))))
+(defun clutch-db-sql-main-op-keyword (sql &optional dialect)
+  "Return main top-level operation keyword for SQL under DIALECT, or nil."
+  (cdr (clutch-db-sql--main-op-match (clutch-db-sql-normalize sql dialect) dialect)))
 
-(defun clutch-db-sql-split-with-clause (sql)
-  "Return (WITH-CLAUSE . MAIN) for SQL, normalized.
+(defun clutch-db-sql-split-with-clause (sql &optional dialect)
+  "Return (WITH-CLAUSE . MAIN) for SQL, normalized under DIALECT.
 WITH-CLAUSE is SQL's leading WITH clause as written, up to its main
 statement MAIN, or nil when SQL has none."
-  (let ((normalized (clutch-db-sql-normalize sql)))
-    (if-let* (((clutch-db-sql-starts-with-keyword-p normalized '("WITH")))
-              (main (car (clutch-db-sql--main-op-match normalized))))
+  (let ((normalized (clutch-db-sql-normalize sql dialect)))
+    (if-let* (((clutch-db-sql-starts-with-keyword-p normalized '("WITH") dialect))
+              (main (car (clutch-db-sql--main-op-match normalized dialect))))
         (cons (substring normalized 0 main) (substring normalized main))
       (cons nil normalized))))
 
@@ -1039,7 +1043,7 @@ Whitespace and comments recognized by DIALECT are blanks."
     (while (and (< pos len)
                 (setq next (if (memq (aref sql pos) '(?\s ?\t ?\n ?\r ?\f))
                                (1+ pos)
-                             (and (memq (aref sql pos) '(?- ?/))
+                             (and (memq (aref sql pos) '(?- ?/ ?#))
                                   (clutch-db-sql-skip-literal-or-comment
                                    sql pos nil dialect)))))
       (setq pos next))
@@ -1055,19 +1059,20 @@ A quoted identifier counts as one name.  BARE-PATTERN matches unquoted names."
    ((eq (string-match (or bare-pattern "[[:alpha:]_][[:alnum:]_$#@]*") sql pos) pos)
     (match-end 0))))
 
-(defun clutch-db-sql-cte-definitions (sql)
-  "Return the CTE definitions in the leading WITH clause of normalized SQL.
-Each is a plist: :name as written; :columns, the names its column list
-gives, or nil without one; :columns-end, the position of that list's
-closing parenthesis; and :start and :end, the bounds of its body.  Return
-nil for a recursive WITH clause or one this parser does not follow."
-  (when-let* (((clutch-db-sql-starts-with-keyword-p sql '("WITH")))
-              (main (car (clutch-db-sql--main-op-match sql))))
+(defun clutch-db-sql-cte-definitions (sql &optional dialect)
+  "Return CTE definitions in the leading WITH clause of normalized SQL.
+DIALECT supplies lexical rules for literals and comments.  Each is a
+plist: :name as written; :columns, the names its column list gives, or
+nil without one; :columns-end, the position of that list's closing
+parenthesis; and :start and :end, the bounds of its body.  Return nil
+for a recursive WITH clause or one this parser does not follow."
+  (when-let* (((clutch-db-sql-starts-with-keyword-p sql '("WITH") dialect))
+              (main (car (clutch-db-sql--main-op-match sql dialect))))
     (let ((pos 4)                       ; Past the leading WITH.
           definitions)
       (cl-labels
           ((token ()
-             (setq pos (clutch-db-sql--skip-blank sql pos))
+             (setq pos (clutch-db-sql--skip-blank sql pos dialect))
              (when-let* ((end (clutch-db-sql--token-end sql pos)))
                (prog1 (substring sql pos end)
                  (setq pos end))))
@@ -1080,11 +1085,11 @@ nil for a recursive WITH clause or one this parser does not follow."
            (group ()
              ;; Move past the parenthesized group that comes next and return
              ;; the bounds of its contents.
-             (setq pos (clutch-db-sql--skip-blank sql pos))
+             (setq pos (clutch-db-sql--skip-blank sql pos dialect))
              (when-let* (((< pos (length sql)))
                          ((eq (aref sql pos) ?\())
                          (close (clutch-db-sql-matching-paren-position
-                                 sql pos)))
+                                 sql pos dialect)))
                (prog1 (cons (1+ pos) close)
                  (setq pos (1+ close)))))
            (names (start end)
@@ -1097,7 +1102,7 @@ nil for a recursive WITH clause or one this parser does not follow."
                     (push (string-trim (substring sql from comma)) result)
                     (setq from (1+ comma)))
                   nil)
-                nil ",")
+                dialect ",")
                (nreverse (cons (string-trim (substring sql from end))
                                result)))))
         (unless (keyword "RECURSIVE")
@@ -1118,7 +1123,7 @@ nil for a recursive WITH clause or one this parser does not follow."
                             :start (car body)
                             :end (cdr body))
                       definitions)
-                (setq pos (clutch-db-sql--skip-blank sql pos))
+                (setq pos (clutch-db-sql--skip-blank sql pos dialect))
                 (cond
                  ((and (< pos main) (eq (aref sql pos) ?,))
                   (cl-incf pos))
@@ -1144,18 +1149,18 @@ Return t when they name the same object, nil when they differ, and
      ((and conn (string= name-a name-b)) t)
      (t 'ambiguous))))
 
-(defun clutch-db-sql-source-chain (sql)
+(defun clutch-db-sql-source-chain (sql &optional dialect)
   "Return the path from normalized SQL's main statement to its table.
-SQL starts with a WITH clause.  The value is a plist.  :levels lists
-\(START END DEFINITION) for each SELECT on the way, from the main
-statement inward, where DEFINITION is the CTE whose body it is, or nil
-for the main statement.  :token is the table the last of them reads, as
-written.  Each SELECT must read a single relation.  Return nil when that
-does not lead to a table, including when whether a name refers to a CTE
-depends on the database, through its case folding or because the CTE is
-the reader itself or defined after it."
-  (when-let* ((definitions (clutch-db-sql-cte-definitions sql)))
-    (let ((start (car (clutch-db-sql--main-op-match sql)))
+SQL starts with a WITH clause parsed under DIALECT.  The value is a
+plist.  :levels lists (START END DEFINITION) for each SELECT on the way,
+from the main statement inward, where DEFINITION is the CTE whose body
+it is, or nil for the main statement.  :token is the table the last of
+them reads, as written.  Each SELECT must read a single relation.
+Return nil when that does not lead to a table, including when whether a
+name refers to a CTE depends on the database, through its case folding
+or because the CTE is the reader itself or defined after it."
+  (when-let* ((definitions (clutch-db-sql-cte-definitions sql dialect)))
+    (let ((start (car (clutch-db-sql--main-op-match sql dialect)))
           (end (length sql))
           (visible definitions)
           definition
@@ -1163,7 +1168,7 @@ the reader itself or defined after it."
       (catch 'done
         (while t
           (let ((token (clutch-db-sql--source-table-token
-                        (substring sql start end) t)))
+                        (substring sql start end) t dialect)))
             (unless token
               (throw 'done nil))
             (push (list start end definition) levels)
@@ -1186,12 +1191,12 @@ the reader itself or defined after it."
                   start (plist-get definition :start)
                   end (plist-get definition :end))))))))
 
-(defun clutch-db-sql-embedded-statements (sql)
-  "Return the statements embedded in SQL, each normalized.
+(defun clutch-db-sql-embedded-statements (sql &optional dialect)
+  "Return the statements embedded in SQL under DIALECT, each normalized.
 These are the bodies of the CTEs in its leading WITH clause and the
 statements of its data change tables, as in DB2's or H2's SELECT * FROM
 FINAL TABLE (INSERT ...)."
-  (let* ((normalized (clutch-db-sql-normalize sql))
+  (let* ((normalized (clutch-db-sql-normalize sql dialect))
          (data-change-tables
           (clutch-db-sql-code-match-positions
            normalized 0 nil
@@ -1203,16 +1208,17 @@ FINAL TABLE (INSERT ...)."
                 (push (clutch-db-sql-normalize
                        (substring normalized (1+ open)
                                   (clutch-db-sql-matching-paren-position
-                                   normalized open)))
+                                   normalized open dialect))
+                       dialect)
                       statements)))
-      (when (clutch-db-sql-starts-with-keyword-p normalized '("WITH"))
-        (let ((masked (clutch-db-sql-mask-literal-or-comment normalized))
+      (when (clutch-db-sql-starts-with-keyword-p normalized '("WITH") dialect)
+        (let ((masked (clutch-db-sql-mask-literal-or-comment normalized dialect))
               (case-fold-search t))
           ;; Before the main statement, a parenthesized group after AS, or
           ;; PostgreSQL's AS [NOT] MATERIALIZED, is a CTE body; any other
           ;; group lists a CTE's columns.
           (clutch-db-sql-scan-code
-           normalized 0 (car (clutch-db-sql--main-op-match normalized))
+           normalized 0 (car (clutch-db-sql--main-op-match normalized dialect))
            (lambda (pos _char depth)
              (when (and (zerop depth)
                         (with-syntax-table clutch-db-sql--syntax-table
@@ -1221,56 +1227,60 @@ FINAL TABLE (INSERT ...)."
                            (substring masked 0 pos))))
                (collect pos))
              nil)
-           nil "(")))
+           dialect "(")))
       (unless (zerop (hash-table-count data-change-tables))
         (clutch-db-sql-scan-code
          normalized 0 nil
          (lambda (pos _char _depth)
            (collect (1- (gethash pos data-change-tables)))
            nil)
-         nil data-change-tables)))
+         dialect data-change-tables)))
     (nreverse statements)))
 
-(defun clutch-db-sql-modifies-data-p (sql)
-  "Return non-nil when SQL modifies table data.
+(defun clutch-db-sql-modifies-data-p (sql &optional dialect)
+  "Return non-nil when SQL modifies table data under DIALECT.
 That is an INSERT, UPDATE, DELETE, MERGE or REPLACE, either as SQL's main
 statement or embedded in it, as PostgreSQL allows in a WITH clause and
 DB2 in a data change table, XTDB's ERASE, or a SELECT INTO a table.
 MySQL's SELECT INTO a file or variables is not."
-  (or (clutch-db-sql-starts-with-keyword-p sql '("ERASE"))
+  (or (clutch-db-sql-starts-with-keyword-p sql '("ERASE") dialect)
       (cl-some (lambda (statement)
-                 (member (clutch-db-sql-main-op-keyword statement)
+                 (member (clutch-db-sql-main-op-keyword statement dialect)
                          '("INSERT" "UPDATE" "DELETE" "MERGE" "REPLACE")))
-               (cons sql (clutch-db-sql-embedded-statements sql)))
-      (when-let* ((into (clutch-db-sql-find-top-level-clause sql "INTO")))
+               (cons sql (clutch-db-sql-embedded-statements sql dialect)))
+      (when-let* ((into (clutch-db-sql-find-top-level-clause
+                         sql "INTO" nil dialect)))
         (let ((case-fold-search t))
           (not (eq (string-match-p
                     "INTO[ \t\n\r]+\\(?:OUTFILE\\|DUMPFILE\\|@\\)" sql into)
                    into))))))
 
-(defun clutch-db-sql-top-level-comma-p (sql start end)
-  "Return non-nil when SQL has a top-level comma between START and END."
+(defun clutch-db-sql-top-level-comma-p (sql start end &optional dialect)
+  "Return non-nil when SQL has a top-level comma between START and END.
+DIALECT supplies lexical rules for literals and comments."
   (clutch-db-sql-scan-code
    sql start end
    (lambda (_pos _ch depth)
      (zerop depth))
-   nil ","))
+   dialect ","))
 
-(defun clutch-db-sql-next-top-level-clause-position (sql start patterns)
+(defun clutch-db-sql-next-top-level-clause-position (sql start patterns &optional dialect)
   "Return earliest top-level clause match in SQL after START for PATTERNS.
 PATTERNS is a list of case-insensitive regex fragments passed to
-`clutch-db-sql-find-top-level-clause'."
-  (car (clutch-db-sql--top-level-clause-match sql start patterns)))
+`clutch-db-sql-find-top-level-clause' under DIALECT."
+  (car (clutch-db-sql--top-level-clause-match sql start patterns dialect)))
 
-(defun clutch-db-sql-from-body-range (sql from-pos)
-  "Return `(START END)' for the top-level FROM body in SQL after FROM-POS."
+(defun clutch-db-sql-from-body-range (sql from-pos &optional dialect)
+  "Return `(START END)' for the top-level FROM body in SQL after FROM-POS.
+DIALECT supplies lexical rules for literals and comments."
   (let ((start (+ from-pos 4)))
     (list start
           (or (clutch-db-sql-next-top-level-clause-position
                sql start
                '("WHERE" "GROUP\\s-+BY" "HAVING" "ORDER\\s-+BY"
                  "LIMIT" "OFFSET" "FETCH" "FOR" "UNION" "INTERSECT"
-                 "EXCEPT"))
+                 "EXCEPT")
+               dialect)
               (length sql)))))
 
 (defconst clutch-db-sql--identifier-token-pattern
@@ -1363,26 +1373,30 @@ A doubled closing delimiter inside, as in \"a\"\"b\", stands for one."
     (when (> (length parts) 2)
       (clutch-db-sql--unquote-identifier (nth (- (length parts) 3) parts)))))
 
-(defun clutch-db-sql--source-table-token (sql &optional simple-only)
-  "Return the top-level source table token for SQL, or nil.
+(defun clutch-db-sql--source-table-token (sql &optional simple-only dialect)
+  "Return the top-level source table token for SQL under DIALECT, or nil.
 When SIMPLE-ONLY is non-nil, require a direct single-table SELECT.  Derived
 tables, joins, comma joins, CTEs, UNION/INTERSECT/EXCEPT, and other ambiguous
 relations return nil.  The returned token preserves identifier quoting."
-  (let* ((normalized (clutch-db-sql-normalize sql))
-         (from-pos (clutch-db-sql-find-top-level-clause normalized "FROM")))
+  (let* ((normalized (clutch-db-sql-normalize sql dialect))
+         (from-pos (clutch-db-sql-find-top-level-clause
+                    normalized "FROM" nil dialect)))
     (when from-pos
       (pcase-let* ((`(,start ,end)
-                    (clutch-db-sql-from-body-range normalized from-pos))
+                    (clutch-db-sql-from-body-range normalized from-pos dialect))
                    (body (string-trim (substring normalized start end))))
         (when (or (not simple-only)
-                  (and (clutch-db-sql-starts-with-keyword-p normalized '("SELECT"))
+                  (and (clutch-db-sql-starts-with-keyword-p
+                        normalized '("SELECT") dialect)
                        (not (string-prefix-p "(" body))
-                       (not (clutch-db-sql-top-level-comma-p normalized start end))
+                       (not (clutch-db-sql-top-level-comma-p
+                             normalized start end dialect))
                        (not (clutch-db-sql-next-top-level-clause-position
-                             normalized 0 '("UNION" "INTERSECT" "EXCEPT")))
+                             normalized 0 '("UNION" "INTERSECT" "EXCEPT")
+                             dialect))
                        (not (let ((join-pos
                                    (clutch-db-sql-find-top-level-clause
-                                    normalized "JOIN" start)))
+                                    normalized "JOIN" start dialect)))
                               (and join-pos (< join-pos end))))))
           (if simple-only
               (car (clutch-db-sql-from-body-parts body))
@@ -1392,19 +1406,20 @@ relations return nil.  The returned token preserves identifier quoting."
                                 body)
               (match-string 1 body))))))))
 
-(defun clutch-db-sql-source-table (sql &optional simple-only)
-  "Return the top-level source table name for SQL, or nil.
+(defun clutch-db-sql-source-table (sql &optional simple-only dialect)
+  "Return the top-level source table name for SQL under DIALECT, or nil.
 When SIMPLE-ONLY is non-nil, require a direct single-table SELECT.  Derived
 tables, joins, comma joins, CTEs, UNION/INTERSECT/EXCEPT, and other ambiguous
 relations return nil."
-  (when-let* ((token (clutch-db-sql--source-table-token sql simple-only)))
+  (when-let* ((token (clutch-db-sql--source-table-token sql simple-only dialect)))
     (clutch-db-sql-table-name token)))
 
-(defun clutch-db-sql-simple-source-token (sql)
-  "Return the table token of simple query SQL as written, or nil.
+(defun clutch-db-sql-simple-source-token (sql &optional dialect)
+  "Return the table token of simple query SQL under DIALECT as written, or nil.
 A query with a WITH clause can read the table through its CTEs."
-  (or (clutch-db-sql--source-table-token sql t)
-      (plist-get (clutch-db-sql-source-chain (clutch-db-sql-normalize sql))
+  (or (clutch-db-sql--source-table-token sql t dialect)
+      (plist-get (clutch-db-sql-source-chain
+                  (clutch-db-sql-normalize sql dialect) dialect)
                  :token)))
 
 (defun clutch-db-sql-destructive-p (sql)
@@ -1420,82 +1435,90 @@ change table.  XTDB's ERASE removes rows with their history."
                (clutch-db-sql-embedded-statements sql))))
 
 (defconst clutch-db-sql--table-history-regexp
-  (let ((gap (concat clutch-db-sql--keyword-gap-regexp "+")))
+  (let ((gap "[ \t\r\n\f]+"))
     (concat "\\bFOR" gap "\\(?:ALL" gap "\\)?"
             "\\(?:SYSTEM_TIME\\|VALID_TIME\\|BUSINESS_TIME\\|APPLICATION_TIME\\)\\b"
             "\\|\\bAS" gap "OF" gap "\\(?:TIMESTAMP\\|SCN\\)\\b"
             "\\|\\bVERSIONS" gap "BETWEEN\\b"))
-  "Regexp matching a clause that reads a table as of another time.")
-
-(defun clutch-db-sql--contains-code-p (sql regexp)
-  "Return non-nil when REGEXP matches in SQL code at any nesting depth."
-  (let ((positions (clutch-db-sql-code-match-positions sql 0 nil regexp)))
-    (unless (zerop (hash-table-count positions))
-      (clutch-db-sql-scan-code
-       sql 0 nil (lambda (pos _char _depth) (gethash pos positions))
-       nil positions))))
+  "Regexp matching a temporal clause in comment-and-literal-masked SQL.")
 
 (defconst clutch-db-sql--row-lock-regexp
-  (let ((gap (concat clutch-db-sql--keyword-gap-regexp "+")))
+  (let ((gap "[ \t\r\n\f]+"))
     (concat "\\bFOR" gap "\\(?:NO" gap "KEY" gap "UPDATE\\|KEY" gap "SHARE\\|UPDATE\\|SHARE\\)\\b"
             "\\|\\bLOCK" gap "IN" gap "SHARE" gap "MODE\\b"))
-  "Explicit row-locking clauses that a count or last-page scan would replay.")
+  "Regexp matching an explicit row-locking clause in masked SQL.")
 
-(defun clutch-db-sql-locks-rows-p (sql)
-  "Return non-nil if SQL explicitly locks selected rows."
-  (clutch-db-sql--contains-code-p sql clutch-db-sql--row-lock-regexp))
+(defun clutch-db-sql--contains-code-p (sql regexp &optional dialect)
+  "Return non-nil when REGEXP matches SQL code masked under DIALECT.
+Masking blanks strings, quoted identifiers and comments using DIALECT's
+rules, so comments between keywords become whitespace."
+  (let ((case-fold-search t))
+    (with-syntax-table clutch-db-sql--syntax-table
+      (string-match-p
+       regexp
+       (clutch-db-sql-mask-literal-or-comment sql dialect t)))))
 
-(defun clutch-db-sql-reads-table-history-p (sql)
+(defun clutch-db-sql-locks-rows-p (sql &optional dialect)
+  "Return non-nil if SQL explicitly locks selected rows under DIALECT."
+  (or (clutch-db-sql--contains-code-p sql clutch-db-sql--row-lock-regexp dialect)
+      (and (plist-get dialect :backslash-escapes-optional)
+           (clutch-db-sql--contains-code-p
+            sql clutch-db-sql--row-lock-regexp
+            (plist-put (copy-sequence dialect) :backslash-escapes nil)))))
+
+(defun clutch-db-sql-reads-table-history-p (sql &optional dialect)
   "Return non-nil when SQL is a query of a table as of another time.
 That is a temporal clause, as in FOR SYSTEM_TIME ALL of SQL:2011, SQL
 Server, MariaDB, DB2 and XTDB, or Oracle's AS OF TIMESTAMP, anywhere in
 SQL, or XTDB's SETTING before a query.  A row of such a result may be a
 past version, which an edit by key would not reach.  The clause must
-start in code, not in a literal, a quoted identifier or a comment, and
-comments between its keywords count as blanks."
-  (or (clutch-db-sql-starts-with-keyword-p sql '("SETTING"))
-      (clutch-db-sql--contains-code-p sql clutch-db-sql--table-history-regexp)))
+start in code, not in a literal, a quoted identifier or a comment under
+DIALECT, and comments between its keywords count as blanks."
+  (or (clutch-db-sql-starts-with-keyword-p sql '("SETTING") dialect)
+      (clutch-db-sql--contains-code-p
+       sql clutch-db-sql--table-history-regexp dialect)))
 
 (defun clutch-db-sql-schema-affecting-p (sql)
   "Return non-nil if SQL is likely to invalidate cached schema."
   (clutch-db-sql-starts-with-keyword-p
    sql '("CREATE" "ALTER" "DROP" "TRUNCATE" "RENAME")))
 
-(defun clutch-db-sql-pageable-query-p (sql)
-  "Return non-nil when SQL is a SELECT that accepts a pagination tail.
+(defun clutch-db-sql-pageable-query-p (sql &optional dialect)
+  "Return non-nil when SQL is a SELECT accepting a pagination tail under DIALECT.
 A SELECT that writes does not.  The tail would cut SELECT INTO short, and
 each page would run a modification embedded in the SELECT again."
-  (and (or (clutch-db-sql-starts-with-keyword-p sql '("SELECT"))
-           (and (clutch-db-sql-starts-with-keyword-p sql '("WITH"))
-                (equal (clutch-db-sql-main-op-keyword sql) "SELECT")))
-       (not (clutch-db-sql-find-top-level-clause sql "INTO"))
-       (not (clutch-db-sql-modifies-data-p sql))))
+  (and (or (clutch-db-sql-starts-with-keyword-p sql '("SELECT") dialect)
+           (and (clutch-db-sql-starts-with-keyword-p sql '("WITH") dialect)
+                (equal (clutch-db-sql-main-op-keyword sql dialect) "SELECT")))
+       (not (clutch-db-sql-find-top-level-clause sql "INTO" nil dialect))
+       (not (clutch-db-sql-modifies-data-p sql dialect))))
 
-(defun clutch-db-sql-select-query-p (sql)
-  "Return non-nil for SQL that yields a result set without writing.
+(defun clutch-db-sql-select-query-p (sql &optional dialect)
+  "Return non-nil for SQL yielding a result set without writing under DIALECT.
 Rows returned by a statement that writes, such as INSERT ... RETURNING or
 a SELECT whose WITH clause modifies data, display all the same."
-  (or (clutch-db-sql-pageable-query-p sql)
+  (or (clutch-db-sql-pageable-query-p sql dialect)
       (clutch-db-sql-starts-with-keyword-p
-       sql '("DESCRIBE" "DESC" "SHOW" "EXPLAIN"))))
+       sql '("DESCRIBE" "DESC" "SHOW" "EXPLAIN") dialect)))
 
-(defun clutch-db-sql-strip-top-level-order-by (sql)
-  "Strip a top-level ORDER BY tail from SQL.
+(defun clutch-db-sql-strip-top-level-order-by (sql &optional dialect)
+  "Strip a top-level ORDER BY tail from SQL under DIALECT.
 Leaves nested ORDER BY clauses inside subqueries or window functions intact."
-  (if-let* ((order-pos (clutch-db-sql-find-top-level-clause sql "ORDER\\s-+BY")))
+  (if-let* ((order-pos (clutch-db-sql-find-top-level-clause
+                        sql "ORDER\\s-+BY" nil dialect)))
       (clutch-db-sql-trim-end (substring sql 0 order-pos))
     sql))
 
-(defun clutch-db-sql-derived-table-body (sql)
-  "Return SQL normalized for derived-table wrapping.
+(defun clutch-db-sql-derived-table-body (sql &optional dialect)
+  "Return SQL normalized for derived-table wrapping under DIALECT.
 Top-level ORDER BY is removed when there is no top-level row limit because
 it is invalid inside derived tables on some dialects and cannot change the
 derived row set.  Limited result sets keep their tail clauses so wrapping
 targets the user's visible result set."
-  (let ((normalized (clutch-db-sql-normalize sql)))
-    (if (clutch-db-sql-has-top-level-row-limit-p normalized)
+  (let ((normalized (clutch-db-sql-normalize sql dialect)))
+    (if (clutch-db-sql-has-top-level-row-limit-p normalized dialect)
         normalized
-      (clutch-db-sql-strip-top-level-order-by normalized))))
+      (clutch-db-sql-strip-top-level-order-by normalized dialect))))
 
 (defun clutch-db-build-count-sql (conn sql)
   "Return a COUNT(*) query for SQL using CONN's derived-table syntax.
@@ -1503,23 +1526,25 @@ Top-level ORDER BY is removed when there is no top-level row limit because it
 cannot affect the row count.  Limited result sets keep their tail clauses so
 counts target the user's visible result set.  A leading WITH clause stays in
 front, as in `clutch-db-apply-where'."
-  (pcase-let ((`(,with . ,main) (clutch-db-sql-split-with-clause sql)))
-    (concat with
-            (format "SELECT COUNT(*) FROM (%s) %s"
-                    (clutch-db-sql-derived-table-body main)
-                    (clutch-db-derived-table-alias conn "_clutch_count")))))
+  (let ((dialect (clutch-db-connection-sql-dialect conn)))
+    (pcase-let ((`(,with . ,main) (clutch-db-sql-split-with-clause sql dialect)))
+      (concat with
+              (format "SELECT COUNT(*) FROM (%s) %s"
+                      (clutch-db-sql-derived-table-body main dialect)
+                      (clutch-db-derived-table-alias conn "_clutch_count"))))))
 
 (defun clutch-db-apply-where (conn sql filter)
   "Return SQL wrapped as a derived table with outer WHERE FILTER.
 CONN supplies the dialect-specific derived-table alias syntax.  Only the
 main statement is wrapped: a leading WITH clause stays in front, because
 SQL Server rejects WITH inside a derived table."
-  (pcase-let ((`(,with . ,main) (clutch-db-sql-split-with-clause sql)))
-    (concat with
-            (format "SELECT * FROM (%s) %s WHERE %s"
-                    (clutch-db-sql-derived-table-body main)
-                    (clutch-db-derived-table-alias conn "_clutch_filter")
-                    filter))))
+  (let ((dialect (clutch-db-connection-sql-dialect conn)))
+    (pcase-let ((`(,with . ,main) (clutch-db-sql-split-with-clause sql dialect)))
+      (concat with
+              (format "SELECT * FROM (%s) %s WHERE %s"
+                      (clutch-db-sql-derived-table-body main dialect)
+                      (clutch-db-derived-table-alias conn "_clutch_filter")
+                      filter)))))
 
 ;;;; Generic interface
 
@@ -1976,9 +2001,16 @@ as in `clutch-db-query-async'.  Return nil to decline before starting.")
 (cl-defgeneric clutch-db-result-query-p (conn sql)
   "Return non-nil when SQL should render as a tabular result for CONN.")
 
-(cl-defmethod clutch-db-result-query-p ((_conn t) sql)
-  "Return non-nil when SQL is a normal SQL result-set query."
-  (clutch-db-sql-select-query-p sql))
+(cl-defmethod clutch-db-result-query-p ((conn t) sql)
+  "Return non-nil when SQL is a normal SQL result-set query for CONN."
+  (let ((trimmed (clutch-db-sql-strip-leading-comments sql)))
+    (when (or (string-prefix-p "#" trimmed)
+              (string-prefix-p "//" trimmed)
+              (string-match-p
+               "\\`\\(?:SELECT\\|WITH\\|DESCRIBE\\|DESC\\|SHOW\\|EXPLAIN\\)\\b"
+               (upcase trimmed)))
+      (clutch-db-sql-select-query-p
+       sql (clutch-db-connection-sql-dialect conn)))))
 
 (cl-defgeneric clutch-db-query-result-context (conn sql)
   "Return result-buffer context plist for SQL on CONN.")
@@ -2030,20 +2062,40 @@ when non-nil, overrides PAGE-NUM for last-window pagination.")
 PAGE-NUM is zero-based, PAGE-SIZE limits each page, and ORDER-BY
 controls the optional sort clause.  PAGE-OFFSET overrides PAGE-NUM
 when non-nil."
-  (if (clutch-db-sql-has-top-level-row-limit-p base-sql)
-      base-sql
-    (let* ((trimmed (clutch-db-sql-trim-end base-sql))
-           (sortable-sql (if order-by
-                             (clutch-db-sql-strip-top-level-order-by trimmed)
-                           trimmed))
-           (offset (or page-offset (* page-num page-size)))
-           (order-clause (when order-by
-                           (format " ORDER BY %s %s"
-                                   (clutch-db-escape-identifier
-                                    conn (car order-by))
-                                   (cdr order-by)))))
-      (format "%s%s LIMIT %d OFFSET %d"
-              sortable-sql (or order-clause "") page-size offset))))
+  (let ((dialect (clutch-db-connection-sql-dialect conn)))
+    (if (clutch-db-sql-has-top-level-row-limit-p base-sql dialect)
+        base-sql
+      (let* ((trimmed (clutch-db-sql-trim-end base-sql))
+             (sortable-sql (if order-by
+                               (clutch-db-sql-strip-top-level-order-by
+                                trimmed dialect)
+                             trimmed))
+             (offset (or page-offset (* page-num page-size)))
+             (order-clause (when order-by
+                             (format " ORDER BY %s %s"
+                                     (clutch-db-escape-identifier
+                                      conn (car order-by))
+                                     (cdr order-by)))))
+        (format "%s%s LIMIT %d OFFSET %d"
+                sortable-sql (or order-clause "") page-size offset)))))
+
+(cl-defgeneric clutch-db-paged-sql-requires-unique-labels-p (conn)
+  "Return non-nil when paged SQL for CONN wraps the query in a view.
+A view wrapper, such as Oracle's ROWNUM pagination at non-zero offsets,
+rejects duplicate column names.")
+
+(cl-defmethod clutch-db-paged-sql-requires-unique-labels-p ((_conn t))
+  "Return nil because LIMIT/OFFSET and OFFSET/FETCH do not wrap in a view."
+  nil)
+
+(cl-defgeneric clutch-db-paged-sql-ambiguous-column-error-p (conn error)
+  "Return non-nil when ERROR on CONN is a view-wrapper duplicate-column error.
+For example, Oracle's ROWNUM pagination fails with ORA-00918 on a valid
+top-level JOIN whose projected columns share a name.")
+
+(cl-defmethod clutch-db-paged-sql-ambiguous-column-error-p ((_conn t) _error)
+  "Return nil when CONN's paged SQL does not wrap projections in a view."
+  nil)
 
 ;; SQL dialect
 

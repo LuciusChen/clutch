@@ -2016,7 +2016,8 @@ Retire the connection if a foreground fetch is in progress."
 
 (defun clutch-jdbc--build-oracle-paged-sql (conn base offset page-size order-by)
   "Build Oracle ROWNUM-based pagination SQL for CONN.
-BASE is the unpaginated SQL, and PAGE-SIZE bounds each page.
+BASE is the unpaginated SQL, OFFSET is the zero-based row offset,
+PAGE-SIZE bounds each page, and ORDER-BY is an optional sort pair.
 Compatible with all Oracle versions (9i+).  Page N (OFFSET>0) adds
 an rn column as a side effect."
   (let ((inner (if order-by
@@ -2029,6 +2030,25 @@ an rn column as a side effect."
       (format "SELECT * FROM (SELECT t.*, ROWNUM rn FROM (%s) t WHERE ROWNUM <= %d) WHERE rn > %d"
               inner (+ offset page-size) offset))))
 
+(cl-defmethod clutch-db-paged-sql-requires-unique-labels-p ((conn clutch-jdbc-conn))
+  "Return non-nil for Oracle JDBC CONN, whose ROWNUM wrapper rejects duplicates."
+  (clutch-jdbc--oracle-conn-p conn))
+
+(cl-defmethod clutch-db-paged-sql-ambiguous-column-error-p ((conn clutch-jdbc-conn) error)
+  "Return non-nil when ERROR on Oracle JDBC CONN is ORA-00918."
+  (when (clutch-jdbc--oracle-conn-p conn)
+    (let* ((details (nth 2 error))
+           (diag (plist-get details :diag)))
+      (or (eql (plist-get diag :vendor-code) 918)
+          (string-match-p "\\bORA-00918\\b" (clutch-db--error-message error))))))
+
+(cl-defmethod clutch-db-connection-sql-dialect ((conn clutch-jdbc-conn))
+  "Return SQL dialect rules for JDBC CONN.
+MySQL-family JDBC sessions do not expose live NO_BACKSLASH_ESCAPES flags."
+  (if (clutch-jdbc--mysql-family-conn-p conn)
+      '(:backslash-escapes t :backslash-escapes-optional t :hash-comments t)
+    (cl-call-next-method)))
+
 (cl-defmethod clutch-db-build-paged-sql ((conn clutch-jdbc-conn) base-sql
                                          page-num page-size
                                          &optional order-by page-offset)
@@ -2039,33 +2059,34 @@ controls the optional sort clause.  PAGE-OFFSET overrides PAGE-NUM
 when non-nil.  DuckDB, Redshift, and ClickHouse JDBC use LIMIT/OFFSET.
 Other databases use SQL:2011 OFFSET/FETCH (Oracle 12c+, SQL Server
 2012+, DB2)."
-  (cond
-   ((clutch-jdbc--limit-offset-conn-p conn)
-    ;; Keep this dialect family explicit; generic JDBC covers engines with
-    ;; materially different pagination syntax under one transport.
-    (cl-call-next-method))
-   ((clutch-db-sql-has-top-level-row-limit-p base-sql)
-    base-sql)
-   (t
-    (let* ((trimmed (clutch-db-sql-trim-end base-sql))
-           (has-user-order-by
-            (clutch-db-sql-find-top-level-clause trimmed "ORDER\\s-+BY"))
-           (sortable-sql (if order-by
-                             (clutch-db-sql-strip-top-level-order-by trimmed)
-                           trimmed))
-           (offset  (or page-offset (* page-num page-size)))
-           (oracle-p (clutch-jdbc--oracle-conn-p conn)))
-      (if oracle-p
-          (clutch-jdbc--build-oracle-paged-sql conn sortable-sql offset page-size order-by)
-        (let ((order-clause (cond
-                             (order-by
-                              (format " ORDER BY %s %s"
-                                      (clutch-db-escape-identifier conn (car order-by))
-                                      (cdr order-by)))
-                             (has-user-order-by "")
-                             (t " ORDER BY (SELECT NULL)"))))
-          (format "%s%s OFFSET %d ROWS FETCH NEXT %d ROWS ONLY"
-                  sortable-sql order-clause offset page-size)))))))
+  (let ((dialect (clutch-db-connection-sql-dialect conn)))
+    (cond
+     ((clutch-jdbc--limit-offset-conn-p conn)
+      ;; Keep this dialect family explicit; generic JDBC covers engines with
+      ;; materially different pagination syntax under one transport.
+      (cl-call-next-method))
+     ((clutch-db-sql-has-top-level-row-limit-p base-sql dialect)
+      base-sql)
+     (t
+      (let* ((trimmed (clutch-db-sql-trim-end base-sql))
+             (has-user-order-by
+              (clutch-db-sql-find-top-level-clause trimmed "ORDER\\s-+BY" nil dialect))
+             (sortable-sql (if order-by
+                               (clutch-db-sql-strip-top-level-order-by trimmed dialect)
+                             trimmed))
+             (offset  (or page-offset (* page-num page-size)))
+             (oracle-p (clutch-jdbc--oracle-conn-p conn)))
+        (if oracle-p
+            (clutch-jdbc--build-oracle-paged-sql conn sortable-sql offset page-size order-by)
+          (let ((order-clause (cond
+                               (order-by
+                                (format " ORDER BY %s %s"
+                                        (clutch-db-escape-identifier conn (car order-by))
+                                        (cdr order-by)))
+                               (has-user-order-by "")
+                               (t " ORDER BY (SELECT NULL)"))))
+            (format "%s%s OFFSET %d ROWS FETCH NEXT %d ROWS ONLY"
+                    sortable-sql order-clause offset page-size))))))))
 
 ;;;; SQL dialect methods
 

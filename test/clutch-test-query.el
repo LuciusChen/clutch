@@ -1596,6 +1596,48 @@ asks as a plain DELETE does."
         (should (string-match-p reason (error-message-string
                                         (should-error (clutch-result-count-total) :type 'user-error))))))))
 
+(ert-deftest clutch-test-row-locking-select-runs-verbatim-and-skips-rewrites ()
+  "Row-locking SELECTs must not gain pagination tails or replay locks."
+  (require 'clutch-db-mysql)
+  (let ((mysql-default (make-mysql-conn :status-flags #x0002))
+        (mysql-nbe (make-mysql-conn :status-flags #x0202)))
+    (pcase-dolist (`(,conn ,sql)
+                   `((,mysql-default "SELECT id FROM items WHERE note = 'don\\'t' FOR UPDATE")
+                     (,mysql-default "SELECT id FROM items FOR # lock\nUPDATE")
+                     (,mysql-nbe "SELECT id FROM items WHERE note = 'abc\\' FOR UPDATE")))
+      (ert-info (sql)
+        (let (executed outcome)
+          (cl-letf (((symbol-function 'clutch-db-live-p) (lambda (_) t))
+                    ((symbol-function 'clutch-db-query-async) (lambda (&rest _) nil))
+                    ((symbol-function 'clutch-db-query)
+                     (lambda (_conn sent)
+                       (push sent executed)
+                       (make-clutch-db-result
+                        :connection conn
+                        :columns '((:name "id" :type-category numeric))
+                        :rows '((1)))))
+                    ((symbol-function 'clutch--prepare-row-identity-query)
+                     (lambda (_conn s) (list :sql s))))
+            (clutch--execute-statement-attempt sql conn t nil nil
+                                               (lambda (res) (setq outcome res))))
+          (should (equal executed (list sql)))
+          (should-not (plist-get outcome :server-pageable))))))
+  (with-temp-buffer
+    (insert "SELECT id FROM items FOR UPDATE")
+    (goto-char (point-min))
+    (setq-local clutch-connection (make-clutch-test-conn :backend 'pg))
+    (cl-letf (((symbol-function 'clutch--ensure-connection) #'ignore))
+      (should (string-match-p
+               "row-locking"
+               (error-message-string
+                (should-error (clutch-export-query (point-min) (point-max))
+                              :type 'user-error))))
+      (should (string-match-p
+               "row-locking"
+               (error-message-string
+                (should-error (clutch-explain-plan (point-min) (point-max) t)
+                              :type 'user-error)))))))
+
 (ert-deftest clutch-test-result-query-commands-ensure-connection-before-query ()
   "Result query commands should reconnect before querying."
   (dolist (command '(page count))
@@ -3303,6 +3345,343 @@ there, and the result keeps its rows and its unknown total."
                   (should-not (clutch-db--foreground-busy-p async-conn))
                 ;; The page load counts its own time once the count's has ended.
                 (should clutch--execution-start-time)))))))))
+
+(ert-deftest clutch-test-last-page-confirms-staged-edits-before-async-work ()
+  "M-> confirms discarding staged edits before querying and handles async cancels."
+  (let ((async-conn (make-clutch-test-conn)))
+    ;; Declining upfront sends no count query and signals cleanly.
+    (clutch-test--with-result-state
+        (:columns '("id") :rows '((1) (2)) :connection async-conn
+                  :base-query "SELECT id FROM t" :server-pageable t :server-rewritable t
+                  :pending-edits '(((0 . 0) . "edited"))
+                  :page-total-rows nil :result-max-rows 2)
+      (setq-local clutch--page-has-more t)
+      (let ((prompts 0))
+        (clutch-test--with-async-statements finishes
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (_prompt) (cl-incf prompts) nil)))
+            (should-error (clutch-result-last-page) :type 'user-error)
+            (should (= prompts 1))
+            (should-not finishes)))))
+    ;; Duplicate-column queries also confirm upfront before scanning rows.
+    (clutch-test--with-result-state
+        (:columns '("id" "id") :rows '((1 1) (2 2)) :connection async-conn
+                  :base-query "SELECT id, id FROM t" :server-pageable t :server-rewritable nil
+                  :pending-edits '(((0 . 0) . "edited"))
+                  :page-total-rows nil :result-max-rows 2)
+      (setq-local clutch--page-has-more t)
+      (let ((prompts 0) streamed)
+        (cl-letf (((symbol-function 'yes-or-no-p)
+                   (lambda (_prompt) (cl-incf prompts) nil))
+                  ((symbol-function 'clutch-db-stream-rows-async)
+                   (lambda (&rest _) (setq streamed t) t)))
+          (should-error (clutch-result-last-page) :type 'user-error)
+          (should (= prompts 1))
+          (should-not streamed))))
+    ;; Accepting upfront prompts once, not again when the count arrives.
+    (clutch-test--with-result-state
+        (:columns '("id") :rows '((1) (2)) :connection async-conn
+                  :base-query "SELECT id FROM t" :server-pageable t :server-rewritable t
+                  :pending-edits '(((0 . 0) . "edited"))
+                  :page-total-rows nil :result-max-rows 2)
+      (setq-local clutch--page-has-more t)
+      (let ((prompts 0))
+        (clutch-test--with-async-statements finishes
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (_prompt) (cl-incf prompts) t))
+                    ((symbol-function 'clutch-db-build-count-sql)
+                     (lambda (&rest _) "SELECT count(*) FROM t"))
+                    ((symbol-function 'clutch-db-build-paged-sql)
+                     (lambda (_conn _sql page-num &rest _)
+                       (format "SELECT id FROM t PAGE %d" page-num)))
+                    ((symbol-function 'clutch--refresh-display) #'ignore)
+                    ((symbol-function 'clutch--refresh-footer-line) #'ignore)
+                    ((symbol-function 'message) #'ignore))
+            (clutch-result-last-page)
+            (should (= prompts 1))
+            (funcall (cdar finishes) (make-clutch-db-result :rows '((5))) nil)
+            (ert-run-idle-timers)
+            (should (= prompts 1))
+            (should (equal (mapcar #'car finishes)
+                           '("SELECT id FROM t PAGE 2" "SELECT count(*) FROM t")))))))
+    ;; An async user-error in an on-result continuation is reported, not escaped.
+    (clutch-test--with-result-state
+        (:columns '("id") :rows '((1) (2)) :connection async-conn
+                  :base-query "SELECT id FROM t" :server-pageable t :server-rewritable t
+                  :pending-edits '(((0 . 0) . "edited"))
+                  :page-total-rows nil :result-max-rows 2)
+      (setq-local clutch--page-has-more nil)
+      (let (messages)
+        (clutch-test--with-async-statements finishes
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_prompt) nil))
+                    ((symbol-function 'clutch-db-build-count-sql)
+                     (lambda (&rest _) "SELECT count(*) FROM t"))
+                    ((symbol-function 'clutch--refresh-footer-line) #'ignore)
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (when fmt (push (apply #'format fmt args) messages)))))
+            (clutch-result-last-page)
+            (funcall (cdar finishes) (make-clutch-db-result :rows '((5))) nil)
+            (ert-run-idle-timers)
+            (should (member "Page change cancelled" messages))
+            (should (= clutch--page-total-rows 5))))))))
+
+(ert-deftest clutch-test-oracle-duplicate-column-join-console-to-last-page ()
+  "An Oracle duplicate-column JOIN should open from a console and navigate through M->."
+  (require 'clutch-db-jdbc)
+  (let* ((oracle-conn (make-clutch-jdbc-conn :driver 'oracle :params '(:driver oracle)))
+         (clutch--running-queries (make-hash-table :test 'eq))
+         (clutch-db--foreground-connections (make-hash-table :test 'eq))
+         (sql "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id ORDER BY a.id")
+         (batches '(((1 10) (2 20)) ((3 30) (4 40)) ((5 50))))
+         (clutch-result-max-rows 2)
+         (console (generate-new-buffer " *clutch-oracle-console*"))
+         (result-buf nil)
+         query-sqls
+         stream-batches-read)
+    (unwind-protect
+        (cl-letf (((symbol-function 'clutch--connection-alive-p) (lambda (_) t))
+                  ((symbol-function 'clutch--ensure-connection) #'ignore)
+                  ((symbol-function 'clutch-db-live-p) (lambda (_) t))
+                  ((symbol-function 'clutch-db-resolution-context) (lambda (_) 'oracle))
+                  ((symbol-function 'clutch-db-metadata-scope) (lambda (_) '("APP")))
+                  ((symbol-function 'clutch-db-row-identity-candidates) (lambda (&rest _) nil))
+                  ((symbol-function 'clutch--load-fk-info) #'ignore)
+                  ((symbol-function 'clutch-result--show-buffer) #'ignore)
+                  ((symbol-function 'clutch--refresh-display) #'ignore)
+                  ((symbol-function 'clutch--refresh-footer-line) #'ignore)
+                  ((symbol-function 'message) #'ignore)
+                  ((symbol-function 'clutch-db-query-async)
+                   (lambda (_conn sent callback)
+                     (push sent query-sqls)
+                     (funcall callback nil
+                              '(clutch-db-error "ORA-00918: column ambiguously defined"
+                                                (:diag (:vendor-code 918))))
+                     t))
+                  ((symbol-function 'clutch-db-stream-rows-async)
+                   (lambda (_conn sent on-rows outcome)
+                     (if (string-match-p "\\bSELECT id FROM a JOIN b\\b" sent)
+                         (funcall outcome nil
+                                  '(clutch-db-error "ORA-00918: column ambiguously defined"
+                                                    (:diag (:vendor-code 918))))
+                       (let ((read 0))
+                         (cl-loop for batch in batches
+                                  do (cl-incf read)
+                                  until (eq (funcall on-rows batch) 'stop))
+                         (push read stream-batches-read)
+                         (funcall outcome
+                                  (make-clutch-db-result
+                                   :connection oracle-conn
+                                   :columns '((:name "ID" :type-category numeric)
+                                              (:name "ID" :type-category numeric))
+                                   :rows nil)
+                                  nil)))
+                     t)))
+          ;; 1. Console execution hits ORA-00918 on ROWNUM page 0 and falls back
+          ;;    to a bounded stream that stops once page-size + 1 rows arrive.
+          (with-current-buffer console
+            (setq-local clutch-connection oracle-conn
+                        clutch--connection-params '(:driver oracle)
+                        clutch--conn-sql-product 'oracle)
+            (clutch--execute sql)
+            (clutch-test--await-queries)
+            (setq result-buf clutch--last-result-buffer))
+          (should (buffer-live-p result-buf))
+          (should (= (length query-sqls) 1))
+          (should (string-match-p "ROWNUM <= 3" (car query-sqls)))
+          ;; Stopped on batch 2 (rows 3-4) without reading batch 3.
+          (should (equal stream-batches-read '(2)))
+          (with-current-buffer result-buf
+            (should clutch--result-server-pageable)
+            (should-not clutch--result-server-rewritable)
+            (should clutch--page-has-more)
+            (should (equal clutch--result-columns '("ID" "ID")))
+            (should (equal clutch--result-rows '((1 10) (2 20))))
+            ;; 2. Next page streams window (2 . 3) without ROWNUM.
+            (clutch-result-next-page)
+            (clutch-test--await-queries)
+            (should (= (length query-sqls) 1))
+            (should (= clutch--page-current 1))
+            (should (equal clutch--result-rows '((3 30) (4 40))))
+            (should clutch--page-has-more)
+            ;; 3. M-> counts via stream and loads the last window.
+            (clutch-result-last-page)
+            (clutch-test--await-queries)
+            (should (= clutch--page-total-rows 5))
+            (should (= clutch--page-current 2))
+            (should (= clutch--page-offset 3))
+            (should (equal clutch--result-rows '((4 40) (5 50))))
+            (should-not clutch--page-has-more)
+            ;; 4. P then M-> again (with total cached) still avoids ROWNUM.
+            (clutch-result-prev-page)
+            (clutch-test--await-queries)
+            (should (= clutch--page-current 1))
+            (should (equal clutch--result-rows '((3 30) (4 40))))
+            (clutch-result-last-page)
+            (clutch-test--await-queries)
+            (should (= (length query-sqls) 1))
+            (should (= clutch--page-current 2))
+            (should (= clutch--page-offset 3))
+            (should (equal clutch--result-rows '((4 40) (5 50))))
+            (should-not clutch--page-has-more)
+            (should-error (clutch-result-last-page) :type 'user-error))
+          ;; 5. A genuinely ambiguous Oracle query still reports ORA-00918.
+          (let (outcome)
+            (with-current-buffer console
+              (clutch--execute-statement-attempt
+               "SELECT id FROM a JOIN b ON a.id = b.id" oracle-conn t nil nil
+               (lambda (res) (setq outcome res)))
+              (clutch-test--await-queries))
+            (should (plist-get outcome :error))
+            (should (string-match-p "ORA-00918"
+                                    (clutch-db--error-message (plist-get outcome :error))))
+            (should-not (clutch-db--foreground-busy-p oracle-conn))))
+      (when (buffer-live-p result-buf) (kill-buffer result-buf))
+      (when (buffer-live-p console) (kill-buffer console)))))
+
+(ert-deftest clutch-test-mysql-hash-comment-limit-pagination-workflow ()
+  "MySQL # comment mentioning LIMIT must paginate consistently across open, N, M->, and export."
+  (let* ((mysql-conn (make-clutch-test-conn :backend 'mysql :params '(:driver mysql)))
+         (clutch--running-queries (make-hash-table :test 'eq))
+         (clutch-db--foreground-connections (make-hash-table :test 'eq))
+         (sql "SELECT id FROM page_probe # LIMIT is intentionally absent\nORDER BY id")
+         (all-rows '((1) (2) (3) (4) (5) (6) (7)))
+         (clutch-result-max-rows 2)
+         (console (generate-new-buffer " *clutch-mysql-hash-console*"))
+         (result-buf nil)
+         sent-sqls)
+    (unwind-protect
+        (cl-letf (((symbol-function 'clutch--connection-alive-p) (lambda (_) t))
+                  ((symbol-function 'clutch--ensure-connection) #'ignore)
+                  ((symbol-function 'clutch-db-live-p) (lambda (_) t))
+                  ((symbol-function 'clutch-db-row-identity-candidates) (lambda (&rest _) nil))
+                  ((symbol-function 'clutch--load-fk-info) #'ignore)
+                  ((symbol-function 'clutch-result--show-buffer) #'ignore)
+                  ((symbol-function 'clutch--refresh-display) #'ignore)
+                  ((symbol-function 'clutch--refresh-footer-line) #'ignore)
+                  ((symbol-function 'message) #'ignore)
+                  ((symbol-function 'clutch-db-query-async)
+                   (lambda (conn sent callback)
+                     (push sent sent-sqls)
+                     (let ((result
+                            (cond
+                             ((string-prefix-p "SELECT COUNT(*) FROM (" sent)
+                              (should (string-match-p
+                                       "# LIMIT is intentionally absent\n) AS _clutch_count\\'"
+                                       sent))
+                              (make-clutch-db-result
+                               :connection conn
+                               :columns '((:name "COUNT(*)" :type-category numeric))
+                               :rows (list (list (length all-rows)))))
+                             ((string-match "LIMIT \\([0-9]+\\) OFFSET \\([0-9]+\\)\\'" sent)
+                              (let* ((limit (string-to-number (match-string 1 sent)))
+                                     (offset (string-to-number (match-string 2 sent)))
+                                     (slice (seq-take (nthcdr offset all-rows) limit)))
+                                (make-clutch-db-result
+                                 :connection conn
+                                 :columns '((:name "id" :type-category numeric))
+                                 :rows slice)))
+                             (t
+                              ;; Unpaged execution returns every row, reproducing the bug.
+                              (make-clutch-db-result
+                               :connection conn
+                               :columns '((:name "id" :type-category numeric))
+                               :rows all-rows)))))
+                       (funcall callback result nil))
+                     t)))
+          (with-current-buffer console
+            (setq-local clutch-connection mysql-conn
+                        clutch--connection-params '(:driver mysql)
+                        clutch--conn-sql-product 'mysql)
+            (clutch--execute sql)
+            (clutch-test--await-queries)
+            (setq result-buf clutch--last-result-buffer))
+          (should (buffer-live-p result-buf))
+          (with-current-buffer result-buf
+            (should clutch--result-server-pageable)
+            (should (= clutch--page-current 0))
+            (should (equal clutch--result-rows '((1) (2))))
+            (should clutch--page-has-more)
+            (clutch-result-next-page)
+            (clutch-test--await-queries)
+            (should (= clutch--page-current 1))
+            (should (equal clutch--result-rows '((3) (4))))
+            (should clutch--page-has-more)
+            (clutch-result-last-page)
+            (clutch-test--await-queries)
+            (should (= clutch--page-total-rows 7))
+            (should (= clutch--page-current 3))
+            (should (= clutch--page-offset 5))
+            (should (equal clutch--result-rows '((6) (7))))
+            (should-not clutch--page-has-more)
+            ;; Export must also see that # LIMIT is a comment and request paged batches.
+            (let (export-page-size)
+              (cl-letf (((symbol-function 'clutch-result--read-query-batches)
+                         (lambda (_eff _query page-size _on-batch done &optional _stream)
+                           (setq export-page-size page-size)
+                           (funcall done nil))))
+                (clutch-result--map-export-batches #'ignore #'ignore))
+              (should (integerp export-page-size))))
+          (setq sent-sqls (nreverse sent-sqls))
+          (should (string-suffix-p "LIMIT 3 OFFSET 0" (nth 0 sent-sqls)))
+          (should (string-suffix-p "LIMIT 3 OFFSET 2" (nth 1 sent-sqls)))
+          (should (string-prefix-p "SELECT COUNT(*) FROM (" (nth 2 sent-sqls)))
+          (should (string-suffix-p "LIMIT 3 OFFSET 5" (nth 3 sent-sqls)))
+          ;; Pair real MySQL # comments before FROM (must skip hidden keys so
+          ;; FROM stays intact) with a '#' string literal (must keep hidden keys
+          ;; so non-PK columns remain editable).
+          (let ((comment-before-from
+                 "SELECT 1 AS marker # loaded into the report\nFROM page_probe")
+                (literal-hash
+                 "SELECT title, CONCAT('#', id) AS ticket FROM tickets ORDER BY id")
+                (clutch--row-identity-cache (make-hash-table :test 'eq))
+                (clutch-result-max-rows 10)
+                sent-pair)
+            (cl-letf (((symbol-function 'clutch-db-row-identity-candidates)
+                       (lambda (_conn table &rest _)
+                         (should (member table '("page_probe" "tickets")))
+                         (list (list :kind 'primary-key :name "PRIMARY" :columns '("id")))))
+                      ((symbol-function 'clutch-db-query-async)
+                       (lambda (conn sent callback)
+                         (push sent sent-pair)
+                         (funcall callback
+                                  (if (string-search "FROM tickets" sent)
+                                      (make-clutch-db-result
+                                       :connection conn
+                                       :columns '((:name "title" :type-category text)
+                                                  (:name "ticket" :type-category text)
+                                                  (:name "clutch__rid_0" :type-category numeric))
+                                       :rows '(("Bug" "#41" 41) ("Fix" "#42" 42)))
+                                    (make-clutch-db-result
+                                     :connection conn
+                                     :columns '((:name "marker" :type-category numeric))
+                                     :rows '((1) (1) (1))))
+                                  nil)
+                         t)))
+              (with-current-buffer console
+                (clutch--execute comment-before-from)
+                (clutch-test--await-queries))
+              (should (equal (car sent-pair)
+                             (concat comment-before-from " LIMIT 11 OFFSET 0")))
+              (with-current-buffer result-buf
+                (should (equal clutch--result-rows '((1) (1) (1)))))
+              (with-current-buffer console
+                (clutch--execute literal-hash)
+                (clutch-test--await-queries))
+              (should (string-match-p
+                       "AS \"clutch__rid_0\" FROM tickets ORDER BY id\n? LIMIT 11 OFFSET 0\\'"
+                       (car sent-pair)))
+              (with-current-buffer result-buf
+                (should clutch--row-identity)
+                (should (equal (plist-get clutch--row-identity :indices) '(2)))
+                (should (equal (clutch--column-names-for-indices
+                                (clutch--visible-columns))
+                               '("title" "ticket")))
+                (should (equal (plist-get (nth 0 clutch--result-column-defs)
+                                          :source-column)
+                               "title"))))))
+      (when (buffer-live-p result-buf) (kill-buffer result-buf))
+      (when (buffer-live-p console) (kill-buffer console)))))
 
 (ert-deftest clutch-test-async-execute-drops-outcome-of-killed-buffer ()
   "A statement finishing after its buffer is killed should only be reported."

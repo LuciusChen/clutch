@@ -5991,6 +5991,11 @@ Listing them should send no catalog query."
                9 10 70 ("OFFSET 70 ROWS" "FETCH NEXT 10 ROWS ONLY") nil)
               ("oracle explicit offset" (:driver oracle) "SELECT * FROM t"
                9 10 70 ("ROWNUM <= 80" "rn > 70") nil)
+              ("oracle CTE with q-quote" (:driver oracle)
+               "WITH c AS (SELECT q'[don't ) SELECT]' AS s FROM dual) SELECT * FROM c"
+               0 10 nil
+               ("\\`SELECT \\* FROM (WITH c AS (SELECT q'\\[don't ) SELECT\\]' AS s FROM dual) SELECT \\* FROM c) WHERE ROWNUM <= 10\\'")
+               nil)
               ("sqlserver preserves ORDER BY" (:driver sqlserver)
                "SELECT * FROM t ORDER BY created_at DESC" 0 10 nil
                ("ORDER BY created_at DESC"
@@ -6025,7 +6030,48 @@ Listing them should send no catalog query."
         (dolist (pattern matches)
           (should (string-match-p pattern sql)))
         (dolist (pattern not-matches)
-          (should-not (string-match-p pattern sql))))))))
+          (should-not (string-match-p pattern sql)))))))
+  (let ((oracle (make-clutch-jdbc-conn :params '(:driver oracle)))
+        (sqlserver (make-clutch-jdbc-conn :params '(:driver sqlserver))))
+    (should (clutch-db-paged-sql-requires-unique-labels-p oracle))
+    (should-not (clutch-db-paged-sql-requires-unique-labels-p sqlserver))
+    (should-not (clutch-db-paged-sql-requires-unique-labels-p
+                 (make-clutch-jdbc-conn :params '(:url "jdbc:duckdb:/tmp/test.duckdb"))))
+    (should (clutch-db-paged-sql-ambiguous-column-error-p
+             oracle '(clutch-db-error "ORA-00918: column ambiguously defined")))
+    (should (clutch-db-paged-sql-ambiguous-column-error-p
+             oracle '(clutch-db-error "failed" (:diag (:vendor-code 918)))))
+    (should-not (clutch-db-paged-sql-ambiguous-column-error-p
+                 oracle '(clutch-db-error "ORA-00942: table or view does not exist")))
+    (should-not (clutch-db-paged-sql-ambiguous-column-error-p
+                 sqlserver '(clutch-db-error "ORA-00918: column ambiguously defined")))
+    (should (equal (clutch-db-build-count-sql
+                    oracle
+                    "WITH c AS (SELECT q'[don't ) SELECT]' AS s FROM dual) SELECT * FROM c")
+                   "WITH c AS (SELECT q'[don't ) SELECT]' AS s FROM dual) SELECT COUNT(*) FROM (SELECT * FROM c) clutch_count"))
+    (should (equal (clutch-db-build-count-sql
+                    oracle
+                    "SELECT q'[don't ORDER BY data]' AS txt FROM dual")
+                   "SELECT COUNT(*) FROM (SELECT q'[don't ORDER BY data]' AS txt FROM dual) clutch_count"))
+    (should (equal (clutch-db-build-count-sql
+                    oracle
+                    "SELECT q'[don't ORDER BY data]' AS txt FROM dual ORDER BY 1")
+                   "SELECT COUNT(*) FROM (SELECT q'[don't ORDER BY data]' AS txt FROM dual) clutch_count"))
+    (should (equal (clutch-db-apply-where
+                    oracle
+                    "SELECT q'[don't ORDER BY data]' AS txt FROM dual"
+                    "TXT IS NOT NULL")
+                   "SELECT * FROM (SELECT q'[don't ORDER BY data]' AS txt FROM dual) clutch_filter WHERE TXT IS NOT NULL"))
+    (should (equal (clutch-db-build-paged-sql
+                    oracle
+                    "SELECT q'[don't ORDER BY data]' AS txt FROM dual"
+                    0 10 '("TXT" . "ASC"))
+                   "SELECT * FROM (SELECT q'[don't ORDER BY data]' AS txt FROM dual ORDER BY \"TXT\" ASC) WHERE ROWNUM <= 10"))
+    (should (equal (clutch-db-build-paged-sql
+                    oracle
+                    "SELECT q'[don't LIMIT 1]' AS txt FROM dual"
+                    0 10)
+                   "SELECT * FROM (SELECT q'[don't LIMIT 1]' AS txt FROM dual) WHERE ROWNUM <= 10"))))
 
 (ert-deftest clutch-db-test-jdbc-paged-sql-sees-a-multi-line-order-by-in-sql-mode ()
   "Paging from a SQL buffer must find an ORDER BY split across lines.
@@ -10801,7 +10847,39 @@ that file, or in a new, empty in-memory database, without a word."
         (should (equal (clutch-db-connection-sql-dialect conn)
                        '(:backslash-escapes t :dollar-quotes t))))))
   (should (equal (clutch-db-connection-sql-dialect (make-clutch-jdbc-conn :driver 'oracle))
-                 (clutch-db-sql-dialect 'oracle))))
+                 (clutch-db-sql-dialect 'oracle)))
+  (should (equal (clutch-db-connection-sql-dialect
+                  (make-clutch-jdbc-conn :params '(:url "jdbc:mysql://localhost:3306/app")))
+                 '(:backslash-escapes t :backslash-escapes-optional t :hash-comments t)))
+  (require 'clutch-db-mysql)
+  (let ((mysql-default (make-mysql-conn :status-flags #x0002))
+        (mysql-nbe (make-mysql-conn :status-flags #x0202))
+        (hash-limit-sql "SELECT id FROM page_probe # LIMIT is intentionally absent\nORDER BY id"))
+    (should (equal (clutch-db-connection-sql-dialect mysql-default)
+                   '(:backslash-escapes t :hash-comments t)))
+    (should (equal (clutch-db-connection-sql-dialect mysql-nbe)
+                   '(:hash-comments t)))
+    (should (equal (clutch-db-build-paged-sql mysql-default hash-limit-sql 0 3)
+                   (concat hash-limit-sql " LIMIT 3 OFFSET 0")))
+    (should (equal (clutch-db-build-paged-sql mysql-default hash-limit-sql 1 3 nil 2)
+                   (concat hash-limit-sql " LIMIT 3 OFFSET 2")))
+    (should (equal (clutch-db-build-paged-sql mysql-default hash-limit-sql 0 3 '("id" . "DESC"))
+                   "SELECT id FROM page_probe # LIMIT is intentionally absent\n ORDER BY `id` DESC LIMIT 3 OFFSET 0"))
+    (should (equal (clutch-db-build-count-sql mysql-default hash-limit-sql)
+                   "SELECT COUNT(*) FROM (SELECT id FROM page_probe # LIMIT is intentionally absent\n) AS _clutch_count"))
+    (should (equal (clutch-db-apply-where mysql-default hash-limit-sql "id > 2")
+                   "SELECT * FROM (SELECT id FROM page_probe # LIMIT is intentionally absent\n) AS _clutch_filter WHERE id > 2"))
+    (should (clutch-db-result-query-p
+             mysql-default "# leading comment\nSELECT id FROM page_probe"))
+    (should (equal (clutch-db-build-count-sql
+                    mysql-default "# leading comment\nSELECT id FROM page_probe")
+                   "SELECT COUNT(*) FROM (SELECT id FROM page_probe) AS _clutch_count"))
+    (should (equal (clutch-db-build-paged-sql
+                    mysql-nbe "SELECT id FROM page_probe WHERE note = 'abc\\' LIMIT 1" 0 3)
+                   "SELECT id FROM page_probe WHERE note = 'abc\\' LIMIT 1"))
+    (should (equal (clutch-db-build-count-sql
+                    mysql-nbe "SELECT id FROM page_probe WHERE note = 'abc\\' AND label = 'ORDER BY fake' ORDER BY id")
+                   "SELECT COUNT(*) FROM (SELECT id FROM page_probe WHERE note = 'abc\\' AND label = 'ORDER BY fake') AS _clutch_count"))))
 
 (ert-deftest clutch-db-test-sqlite-select-routing-tolerates-comments-and-syntax ()
   "SQLite row-yielding detection should tolerate comments and SQL syntax."

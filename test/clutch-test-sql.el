@@ -382,6 +382,70 @@ controls liveness and defaults to t."
         (dolist (sql rejected)
           (should-not (funcall predicate sql)))))))
 
+(ert-deftest clutch-test-dialect-aware-code-classifiers ()
+  "Row-lock, history and limit classifiers should respect dialect rules."
+  (let ((pg (clutch-db-sql-dialect 'postgres))
+        (mysql (clutch-db-sql-dialect 'mysql))
+        (mysql-nbe '(:hash-comments t))
+        (mysql-jdbc '(:backslash-escapes t :backslash-escapes-optional t :hash-comments t))
+        (oracle (clutch-db-sql-dialect 'oracle)))
+    (should-not (clutch-db-sql-locks-rows-p
+                 "SELECT id, $$note for update $$ AS note FROM items" pg))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id, $$note$$ AS note FROM items FOR UPDATE" pg))
+    (should-not (clutch-db-sql-reads-table-history-p
+                 "SELECT id, $$ as of timestamp $$ AS note FROM items" pg))
+    (should-not (clutch-db-sql-locks-rows-p
+                 "SELECT id FROM items # check for update" mysql))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id FROM items FOR # lock\nUPDATE" mysql))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id FROM items FOR#lock\nUPDATE" mysql))
+    (should-not (clutch-db-sql-locks-rows-p
+                 "SELECT id, 'don\\'t for update' FROM items" mysql))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id, 'don\\'t' FROM items FOR UPDATE" mysql))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id FROM items WHERE note = 'abc\\' FOR UPDATE" mysql-nbe))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id FROM items WHERE note = 'abc\\' FOR UPDATE" mysql-jdbc))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id, 'don\\'t' FROM items FOR UPDATE" mysql-jdbc))
+    (should-not (clutch-db-sql-locks-rows-p
+                 "SELECT id, q'[don't for update]' FROM items" oracle))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id, q'[don't]' FROM items FOR UPDATE" oracle))
+    (should-not (clutch-db-sql-has-top-level-row-limit-p
+                 "SELECT id, 'don\\'t LIMIT 1' FROM items" mysql))
+    (should-not (clutch-db-sql-has-top-level-row-limit-p
+                 "SELECT id FROM page_probe # LIMIT is intentionally absent\nORDER BY id"
+                 mysql))
+    (should (clutch-db-sql-has-top-level-row-limit-p
+             "SELECT id FROM items WHERE note = 'abc\\' LIMIT 1" mysql-nbe))
+    (should-not (clutch-db-sql-has-top-level-row-limit-p
+                 "SELECT id, q'[don't LIMIT 1]' FROM items" oracle))
+    (should (equal (clutch-db-sql-strip-top-level-order-by
+                    "SELECT q'[don't ORDER BY data]' AS txt FROM dual"
+                    oracle)
+                   "SELECT q'[don't ORDER BY data]' AS txt FROM dual"))
+    (should (equal (clutch-db-sql-strip-top-level-order-by
+                    "SELECT q'[don't ORDER BY data]' AS txt FROM dual ORDER BY 1"
+                    oracle)
+                   "SELECT q'[don't ORDER BY data]' AS txt FROM dual"))
+    (should (equal (clutch-db-sql-strip-top-level-order-by
+                    "SELECT id FROM page_probe # ORDER BY fake\nORDER BY id"
+                    mysql)
+                   "SELECT id FROM page_probe # ORDER BY fake\n"))
+    (should (clutch-db-sql-pageable-query-p
+             "# leading comment\nSELECT id FROM page_probe" mysql))
+    (should (clutch-db-sql-pageable-query-p
+             "SELECT id FROM page_probe # INTO comment\nORDER BY id" mysql))
+    (should (clutch-db-sql-pageable-query-p
+             "SELECT q'[don't INTO x]' AS txt FROM dual" oracle))
+    (should (clutch-db-sql-pageable-query-p
+             "WITH c AS (SELECT q'[don't ) DELETE]' AS s FROM dual) SELECT * FROM c"
+             oracle))))
+
 (ert-deftest clutch-test-cte-definitions-and-source-chain ()
   "CTE definitions and the chain to their table should follow SQL scoping."
   (let ((sql "WITH c (k, \"V\") AS MATERIALIZED (SELECT id, name FROM t) /* next */, d AS (SELECT * FROM c) SELECT * FROM d"))
@@ -1260,7 +1324,13 @@ Keywords inside a function body are literal text, not clauses."
                       expected)))))
     (should-not (clutch--server-rewritable-result-p
                  "WITH x AS (SELECT id, name FROM t) SELECT id, name AS id FROM x"
-                 '((:name "id") (:name "id"))))))
+                 '((:name "id") (:name "id"))))
+    (should-not (clutch--server-rewritable-result-p
+                 "SELECT id, id + 1 FROM t"
+                 '((:name "id") (:name ""))))
+    (should-not (clutch--server-rewritable-result-p
+                 "SELECT id, name FROM t FOR UPDATE"
+                 columns))))
 
 (ert-deftest clutch-test-count-filtered-ordered-query-strips-inner-order-by ()
   "COUNT over filtered SQL should not keep an invalid inner ORDER BY."

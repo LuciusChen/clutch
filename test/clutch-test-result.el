@@ -1485,7 +1485,26 @@ table."
             (clutch-test--await-queries))
           (should (= clutch--page-total-rows 30))
           (should (equal (car shown) "Already on last page")))
-        (should-error (clutch-result-last-page) :type 'user-error)))))
+        (should-error (clutch-result-last-page) :type 'user-error))))
+  (ert-info ("duplicate-labels-tail-window")
+    (let ((clutch-result-max-rows 2))
+      (clutch-test--with-sqlite-result (conn result)
+          '("CREATE TABLE a (id INTEGER PRIMARY KEY)"
+            "CREATE TABLE b (id INTEGER PRIMARY KEY)"
+            "INSERT INTO a VALUES (1), (2), (3), (4), (5)"
+            "INSERT INTO b VALUES (10), (20), (30), (40), (50)")
+          "SELECT a.id, b.id FROM a JOIN b ON b.id = a.id * 10 ORDER BY a.id"
+        (should-not clutch--result-server-rewritable)
+        (should (equal clutch--result-columns '("id" "id")))
+        (should (equal clutch--result-rows '((1 10) (2 20))))
+        (clutch-result-last-page)
+        (clutch-test--await-queries)
+        (should (= clutch--page-total-rows 5))
+        (should (= clutch--page-current 2))
+        (should (= clutch--page-offset 3))
+        (should (equal clutch--result-columns '("id" "id")))
+        (should (equal clutch--result-rows '((4 40) (5 50))))
+        (should-not clutch--page-has-more)))))
 
 (ert-deftest clutch-test-sort-cycle-real-sqlite-workflow ()
   "Keyboard and header sorting should cycle a column's sort state.
