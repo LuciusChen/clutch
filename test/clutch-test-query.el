@@ -1598,24 +1598,30 @@ asks as a plain DELETE does."
 
 (ert-deftest clutch-test-row-locking-select-runs-verbatim-and-skips-rewrites ()
   "Row-locking SELECTs must not gain pagination tails or replay locks."
-  (let ((conn (make-clutch-test-conn :backend 'mysql))
-        executed
-        outcome)
-    (cl-letf (((symbol-function 'clutch-db-query)
-               (lambda (_conn sql)
-                 (push sql executed)
-                 (make-clutch-db-result
-                  :connection conn
-                  :columns '((:name "id" :type-category numeric))
-                  :rows '((1)))))
-              ((symbol-function 'clutch--prepare-row-identity-query)
-               (lambda (_conn sql) (list :sql sql))))
-      (clutch--execute-statement-attempt
-       "SELECT id FROM items WHERE note = 'don\\'t' FOR UPDATE"
-       conn t nil nil
-       (lambda (res) (setq outcome res))))
-    (should (equal executed '("SELECT id FROM items WHERE note = 'don\\'t' FOR UPDATE")))
-    (should-not (plist-get outcome :server-pageable)))
+  (require 'clutch-db-mysql)
+  (let ((mysql-default (make-mysql-conn :status-flags #x0002))
+        (mysql-nbe (make-mysql-conn :status-flags #x0202)))
+    (pcase-dolist (`(,conn ,sql)
+                   `((,mysql-default "SELECT id FROM items WHERE note = 'don\\'t' FOR UPDATE")
+                     (,mysql-default "SELECT id FROM items FOR # lock\nUPDATE")
+                     (,mysql-nbe "SELECT id FROM items WHERE note = 'abc\\' FOR UPDATE")))
+      (ert-info (sql)
+        (let (executed outcome)
+          (cl-letf (((symbol-function 'clutch-db-live-p) (lambda (_) t))
+                    ((symbol-function 'clutch-db-query-async) (lambda (&rest _) nil))
+                    ((symbol-function 'clutch-db-query)
+                     (lambda (_conn sent)
+                       (push sent executed)
+                       (make-clutch-db-result
+                        :connection conn
+                        :columns '((:name "id" :type-category numeric))
+                        :rows '((1)))))
+                    ((symbol-function 'clutch--prepare-row-identity-query)
+                     (lambda (_conn s) (list :sql s))))
+            (clutch--execute-statement-attempt sql conn t nil nil
+                                               (lambda (res) (setq outcome res))))
+          (should (equal executed (list sql)))
+          (should-not (plist-get outcome :server-pageable))))))
   (with-temp-buffer
     (insert "SELECT id FROM items FOR UPDATE")
     (goto-char (point-min))
@@ -3420,49 +3426,118 @@ there, and the result keeps its rows and its unknown total."
             (should (member "Page change cancelled" messages))
             (should (= clutch--page-total-rows 5))))))))
 
-(ert-deftest clutch-test-last-page-duplicate-labels-and-view-paged-backend ()
-  "Duplicate-column M-> reads the tail window even when count was cached on Oracle."
-  (let ((oracle-conn (make-clutch-test-conn))
-        paged-called
-        streamed)
-    (clutch-test--with-result-state
-        (:columns '("id" "id") :rows '((1 10) (2 20)) :connection oracle-conn
-                  :base-query "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id"
-                  :server-pageable t :server-rewritable nil
-                  :page-total-rows 5 :result-max-rows 2)
-      (setq-local clutch--page-has-more t)
-      (cl-letf (((symbol-function 'clutch-db-paged-sql-requires-unique-labels-p)
-                 (lambda (_conn) t))
-                ((symbol-function 'clutch-db-build-paged-sql)
-                 (lambda (&rest _) (setq paged-called t) "BAD"))
-                ((symbol-function 'clutch-db-stream-rows-async)
-                 (lambda (_conn _sql on-rows outcome)
-                   (setq streamed t)
-                   (funcall on-rows '((1 10) (2 20) (3 30)))
-                   (funcall on-rows '((4 40) (5 50)))
-                   (funcall outcome
-                            (make-clutch-db-result
-                             :connection oracle-conn
-                             :columns '((:name "id") (:name "id"))
-                             :rows nil)
-                            nil)
-                   t))
-                ((symbol-function 'clutch--refresh-display) #'ignore)
-                ((symbol-function 'clutch--refresh-footer-line) #'ignore)
-                ((symbol-function 'message) #'ignore))
-        (clutch-result-last-page)
-        (ert-run-idle-timers)
-        (should streamed)
-        (should-not paged-called)
-        (should (= clutch--page-total-rows 5))
-        (should (= clutch--page-current 2))
-        (should (= clutch--page-offset 3))
-        (should (equal clutch--result-columns '("id" "id")))
-        (should (equal clutch--result-rows '((4 40) (5 50))))
-        (should-not clutch--page-has-more)
-        (setq streamed nil)
-        (should-error (clutch-result-last-page) :type 'user-error)
-        (should-not streamed)))))
+(ert-deftest clutch-test-oracle-duplicate-column-join-console-to-last-page ()
+  "An Oracle duplicate-column JOIN should open from a console and navigate through M->."
+  (require 'clutch-db-jdbc)
+  (let* ((oracle-conn (make-clutch-jdbc-conn :driver 'oracle :params '(:driver oracle)))
+         (clutch--running-queries (make-hash-table :test 'eq))
+         (clutch-db--foreground-connections (make-hash-table :test 'eq))
+         (sql "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id ORDER BY a.id")
+         (batches '(((1 10) (2 20)) ((3 30) (4 40)) ((5 50))))
+         (clutch-result-max-rows 2)
+         (console (generate-new-buffer " *clutch-oracle-console*"))
+         (result-buf nil)
+         query-sqls
+         stream-batches-read)
+    (unwind-protect
+        (cl-letf (((symbol-function 'clutch--connection-alive-p) (lambda (_) t))
+                  ((symbol-function 'clutch--ensure-connection) #'ignore)
+                  ((symbol-function 'clutch-db-live-p) (lambda (_) t))
+                  ((symbol-function 'clutch-db-resolution-context) (lambda (_) 'oracle))
+                  ((symbol-function 'clutch-db-metadata-scope) (lambda (_) '("APP")))
+                  ((symbol-function 'clutch-db-row-identity-candidates) (lambda (&rest _) nil))
+                  ((symbol-function 'clutch--load-fk-info) #'ignore)
+                  ((symbol-function 'clutch-result--show-buffer) #'ignore)
+                  ((symbol-function 'clutch--refresh-display) #'ignore)
+                  ((symbol-function 'clutch--refresh-footer-line) #'ignore)
+                  ((symbol-function 'message) #'ignore)
+                  ((symbol-function 'clutch-db-query-async)
+                   (lambda (_conn sent callback)
+                     (push sent query-sqls)
+                     (funcall callback nil
+                              '(clutch-db-error "ORA-00918: column ambiguously defined"
+                                                (:diag (:vendor-code 918))))
+                     t))
+                  ((symbol-function 'clutch-db-stream-rows-async)
+                   (lambda (_conn sent on-rows outcome)
+                     (if (string-match-p "\\bSELECT id FROM a JOIN b\\b" sent)
+                         (funcall outcome nil
+                                  '(clutch-db-error "ORA-00918: column ambiguously defined"
+                                                    (:diag (:vendor-code 918))))
+                       (let ((read 0))
+                         (cl-loop for batch in batches
+                                  do (cl-incf read)
+                                  until (eq (funcall on-rows batch) 'stop))
+                         (push read stream-batches-read)
+                         (funcall outcome
+                                  (make-clutch-db-result
+                                   :connection oracle-conn
+                                   :columns '((:name "ID" :type-category numeric)
+                                              (:name "ID" :type-category numeric))
+                                   :rows nil)
+                                  nil)))
+                     t)))
+          ;; 1. Console execution hits ORA-00918 on ROWNUM page 0 and falls back
+          ;;    to a bounded stream that stops once page-size + 1 rows arrive.
+          (with-current-buffer console
+            (setq-local clutch-connection oracle-conn
+                        clutch--connection-params '(:driver oracle)
+                        clutch--conn-sql-product 'oracle)
+            (clutch--execute sql)
+            (clutch-test--await-queries)
+            (setq result-buf clutch--last-result-buffer))
+          (should (buffer-live-p result-buf))
+          (should (= (length query-sqls) 1))
+          (should (string-match-p "ROWNUM <= 3" (car query-sqls)))
+          ;; Stopped on batch 2 (rows 3-4) without reading batch 3.
+          (should (equal stream-batches-read '(2)))
+          (with-current-buffer result-buf
+            (should clutch--result-server-pageable)
+            (should-not clutch--result-server-rewritable)
+            (should clutch--page-has-more)
+            (should (equal clutch--result-columns '("ID" "ID")))
+            (should (equal clutch--result-rows '((1 10) (2 20))))
+            ;; 2. Next page streams window (2 . 3) without ROWNUM.
+            (clutch-result-next-page)
+            (clutch-test--await-queries)
+            (should (= (length query-sqls) 1))
+            (should (= clutch--page-current 1))
+            (should (equal clutch--result-rows '((3 30) (4 40))))
+            (should clutch--page-has-more)
+            ;; 3. M-> counts via stream and loads the last window.
+            (clutch-result-last-page)
+            (clutch-test--await-queries)
+            (should (= clutch--page-total-rows 5))
+            (should (= clutch--page-current 2))
+            (should (= clutch--page-offset 3))
+            (should (equal clutch--result-rows '((4 40) (5 50))))
+            (should-not clutch--page-has-more)
+            ;; 4. P then M-> again (with total cached) still avoids ROWNUM.
+            (clutch-result-prev-page)
+            (clutch-test--await-queries)
+            (should (= clutch--page-current 1))
+            (should (equal clutch--result-rows '((3 30) (4 40))))
+            (clutch-result-last-page)
+            (clutch-test--await-queries)
+            (should (= (length query-sqls) 1))
+            (should (= clutch--page-current 2))
+            (should (= clutch--page-offset 3))
+            (should (equal clutch--result-rows '((4 40) (5 50))))
+            (should-not clutch--page-has-more)
+            (should-error (clutch-result-last-page) :type 'user-error))
+          ;; 5. A genuinely ambiguous Oracle query still reports ORA-00918.
+          (let (outcome)
+            (with-current-buffer console
+              (clutch--execute-statement-attempt
+               "SELECT id FROM a JOIN b ON a.id = b.id" oracle-conn t nil nil
+               (lambda (res) (setq outcome res)))
+              (clutch-test--await-queries))
+            (should (plist-get outcome :error))
+            (should (string-match-p "ORA-00918"
+                                    (clutch-db--error-message (plist-get outcome :error))))
+            (should-not (clutch-db--foreground-busy-p oracle-conn))))
+      (when (buffer-live-p result-buf) (kill-buffer result-buf))
+      (when (buffer-live-p console) (kill-buffer console)))))
 
 (ert-deftest clutch-test-async-execute-drops-outcome-of-killed-buffer ()
   "A statement finishing after its buffer is killed should only be reported."

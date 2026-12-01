@@ -383,9 +383,11 @@ controls liveness and defaults to t."
           (should-not (funcall predicate sql)))))))
 
 (ert-deftest clutch-test-dialect-aware-code-classifiers ()
-  "Row-lock and table-history classifiers should respect dialect quoting rules."
+  "Row-lock, history and limit classifiers should respect dialect rules."
   (let ((pg (clutch-db-sql-dialect 'postgres))
         (mysql (clutch-db-sql-dialect 'mysql))
+        (mysql-nbe '(:hash-comments t))
+        (mysql-jdbc '(:backslash-escapes t :backslash-escapes-optional t :hash-comments t))
         (oracle (clutch-db-sql-dialect 'oracle)))
     (should-not (clutch-db-sql-locks-rows-p
                  "SELECT id, $$note for update $$ AS note FROM items" pg))
@@ -395,14 +397,30 @@ controls liveness and defaults to t."
                  "SELECT id, $$ as of timestamp $$ AS note FROM items" pg))
     (should-not (clutch-db-sql-locks-rows-p
                  "SELECT id FROM items # check for update" mysql))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id FROM items FOR # lock\nUPDATE" mysql))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id FROM items FOR#lock\nUPDATE" mysql))
     (should-not (clutch-db-sql-locks-rows-p
                  "SELECT id, 'don\\'t for update' FROM items" mysql))
     (should (clutch-db-sql-locks-rows-p
              "SELECT id, 'don\\'t' FROM items FOR UPDATE" mysql))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id FROM items WHERE note = 'abc\\' FOR UPDATE" mysql-nbe))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id FROM items WHERE note = 'abc\\' FOR UPDATE" mysql-jdbc))
+    (should (clutch-db-sql-locks-rows-p
+             "SELECT id, 'don\\'t' FROM items FOR UPDATE" mysql-jdbc))
     (should-not (clutch-db-sql-locks-rows-p
                  "SELECT id, q'[don't for update]' FROM items" oracle))
     (should (clutch-db-sql-locks-rows-p
-             "SELECT id, q'[don't]' FROM items FOR UPDATE" oracle))))
+             "SELECT id, q'[don't]' FROM items FOR UPDATE" oracle))
+    (should-not (clutch-db-sql-has-top-level-row-limit-p
+                 "SELECT id, 'don\\'t LIMIT 1' FROM items" mysql))
+    (should (clutch-db-sql-has-top-level-row-limit-p
+             "SELECT id FROM items WHERE note = 'abc\\' LIMIT 1" mysql-nbe))
+    (should-not (clutch-db-sql-has-top-level-row-limit-p
+                 "SELECT id, q'[don't LIMIT 1]' FROM items" oracle))))
 
 (ert-deftest clutch-test-cte-definitions-and-source-chain ()
   "CTE definitions and the chain to their table should follow SQL scoping."

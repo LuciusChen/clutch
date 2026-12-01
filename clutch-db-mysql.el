@@ -59,6 +59,7 @@
 (declare-function mysql-result-rows "mysql" (object))
 (declare-function mysql-result-warnings "mysql" (object))
 (declare-function mysql-conn-server-version "mysql" (conn))
+(declare-function mysql-conn-status-flags "mysql" (conn))
 (declare-function mysql-rollback "mysql" (conn))
 (declare-function mysql-select-database "mysql" (conn database))
 (declare-function mysql-set-autocommit "mysql" (conn autocommit))
@@ -837,6 +838,18 @@ Decline when the installed mysql.el cannot execute asynchronously."
       result)))
 
 ;;;; SQL dialect methods
+
+(defconst clutch-db-mysql--status-no-backslash-escapes #x0200
+  "MySQL server status flag indicating NO_BACKSLASH_ESCAPES is active.")
+
+(cl-defmethod clutch-db-connection-sql-dialect ((conn mysql-conn))
+  "Return MySQL SQL dialect rules reflecting CONN's live backslash mode."
+  (let ((flags (and (fboundp 'mysql-conn-status-flags)
+                    (mysql-conn-status-flags conn))))
+    (if (and (integerp flags)
+             (not (zerop (logand flags clutch-db-mysql--status-no-backslash-escapes))))
+        '(:hash-comments t)
+      '(:backslash-escapes t :hash-comments t))))
 
 (cl-defmethod clutch-db-escape-identifier ((_conn mysql-conn) name)
   "Escape NAME as a MySQL identifier (backtick-quoted)."

@@ -1064,10 +1064,10 @@ SELECT without its own row limit or explicit row-locking clause under DIALECT,
 and the actual result labels must be unique and nonempty.  After a WITH clause,
 the main statement is checked, so a CTE may be its table.  Arbitrary query
 results are displayed as result sets instead."
-  (let* ((analysis-sql (cdr (clutch-db-sql-split-with-clause sql)))
+  (let* ((analysis-sql (cdr (clutch-db-sql-split-with-clause sql dialect)))
          (table (clutch-db-sql-source-table analysis-sql)))
     (and table
-         (not (clutch-db-sql-has-top-level-row-limit-p analysis-sql))
+         (not (clutch-db-sql-has-top-level-row-limit-p analysis-sql dialect))
          (not (clutch-db-sql-locks-rows-p analysis-sql dialect))
          (clutch--row-identity-augmentable-sql-p analysis-sql table)
          (clutch--unique-result-labels-p columns))))
@@ -1252,6 +1252,43 @@ its table again."
       (clutch-db-resolution-context connection)
     ((clutch-db-error quit) 'unknown)))
 
+(defun clutch--stream-page-window-async (conn sql offset limit region callback)
+  "Fetch up to LIMIT rows of SQL from OFFSET on CONN without wrapping SQL.
+Use `clutch-db-stream-rows-async' so the backend closes its cursor as
+soon as LIMIT rows past OFFSET arrive.  REGION marks statement status
+when non-nil.  Pass (RESULT ERROR CANCELLED) to CALLBACK like
+`clutch--run-db-query-async'.  Return nil if CONN cannot stream rows."
+  (let ((buffer (current-buffer))
+        (skip offset)
+        (remaining limit)
+        collected)
+    (clutch--run-db-query-async
+     conn sql region
+     (lambda (result error &optional cancelled)
+       (when (and result (not error) (not cancelled))
+         (setf (clutch-db-result-rows result) (nreverse collected)))
+       (funcall callback result error cancelled))
+     (lambda (outcome)
+       (clutch-db-stream-rows-async
+        conn sql
+        (lambda (rows)
+          (cond
+           ((or (not (buffer-live-p buffer))
+                (not (eq conn (buffer-local-value 'clutch-connection buffer)))
+                (plist-get (gethash conn clutch--running-queries) :cancelling))
+            'stop)
+           (t
+            (when (> skip 0)
+              (let ((drop (min skip (length rows))))
+                (setq skip (- skip drop)
+                      rows (nthcdr drop rows))))
+            (while (and rows (> remaining 0))
+              (push (pop rows) collected)
+              (cl-decf remaining))
+            (when (<= remaining 0)
+              'stop))))
+        outcome)))))
+
 (defun clutch--execute-statement-attempt
     (sql connection present-result-p result-context region k)
   "Attempt one SQL statement on CONNECTION and call K with an outcome plist.
@@ -1298,67 +1335,94 @@ and signal `clutch-query-interrupted'."
                         (and prepare-result-p
                              (if (plist-member result-context :server-pageable)
                                  (plist-get result-context :server-pageable)
-                               (and (clutch-db-sql-pageable-query-p identity-sql)
-                                    (not (clutch-db-sql-has-top-level-row-limit-p identity-sql))
-                                    (not (clutch-db-sql-locks-rows-p
-                                          identity-sql
-                                          (clutch-db-connection-sql-dialect connection)))))))
+                               (let ((dialect (clutch-db-connection-sql-dialect connection)))
+                                 (and (clutch-db-sql-pageable-query-p identity-sql)
+                                      (not (clutch-db-sql-has-top-level-row-limit-p
+                                            identity-sql dialect))
+                                      (not (clutch-db-sql-locks-rows-p
+                                            identity-sql dialect)))))))
                        (execution-sql
                         (if server-pageable
                             (clutch-db-build-paged-sql
                              connection identity-sql 0 (1+ clutch-result-max-rows) nil 0)
                           identity-sql))
+                       (retried-ambiguous nil)
                        (start (float-time)))
                   (clutch--remember-execute-debug-event
                    connection "start" sql source-buffer nil nil
                    (and prepare-result-p
                         (list :execution-sql (clutch--debug-sql-preview execution-sql)
                               :server-pageable server-pageable)))
-                  (cl-flet ((finish (result err &optional cancelled)
-                              (release)
-                              (let* ((elapsed (- (float-time) start))
-                                     (moved (not (equal (cadr before)
-                                                        (clutch-db-metadata-scope connection))))
-                                     (outcome
-                                      (if (or err (eq cancelled 'confirmed))
-                                          (list :error err
-                                                :cancelled cancelled
-                                                :connection connection
-                                                :elapsed elapsed
-                                                :result-context result-context
-                                                :source-buffer source-buffer)
-                                        (unless (clutch-db-result-connection result)
-                                          (setf (clutch-db-result-connection result)
-                                                connection))
-                                        (when (clutch-db-result-columns result)
-                                          (setq result-query-p t))
-                                        (clutch--remember-execute-debug-event
-                                         connection "success" sql source-buffer
-                                         (clutch--query-debug-summary result) elapsed)
-                                        (unless result-query-p
-                                          (clutch--forget-row-identities connection))
-                                        (list :result result
-                                              :connection connection
-                                              :elapsed elapsed
-                                              :result-query-p result-query-p
-                                              :resolution-context
-                                              (and result-query-p
-                                                   present-result-p
-                                                   ;; A batch can return rows before switching database.
-                                                   (if moved 'unknown
-                                                     (clutch--read-resolution-context connection)))
-                                              :row-identity-prep row-identity-prep
-                                              :server-pageable server-pageable
-                                              :result-context result-context
-                                              :source-buffer source-buffer
-                                              :cancelled cancelled))))
-                                ;; A batch can change database before a later statement fails.
-                                (clutch--sync-statement-metadata
-                                 connection (unless (or err (eq cancelled 'confirmed)) sql)
-                                 before moved)
-                                (if dispatching
-                                    (setq inline-outcome outcome)
-                                  (funcall k outcome)))))
+                  (cl-labels
+                      ((finish (result err &optional cancelled)
+                         (if (and err (not cancelled) (not retried-ambiguous)
+                                  server-pageable (not (equal execution-sql identity-sql))
+                                  (buffer-live-p source-buffer)
+                                  (eq connection (buffer-local-value 'clutch-connection source-buffer))
+                                  (clutch-db-paged-sql-ambiguous-column-error-p connection err)
+                                  (clutch--connection-alive-p connection))
+                             (let (started)
+                               (setq retried-ambiguous t)
+                               (clutch-db-clear-error-details connection)
+                               (unwind-protect
+                                   (condition-case retry-err
+                                       (if (with-current-buffer source-buffer
+                                             (clutch--stream-page-window-async
+                                              connection identity-sql 0
+                                              (1+ clutch-result-max-rows)
+                                              region #'finish))
+                                           (setq started t)
+                                         (setq started t)
+                                         (finish nil err cancelled))
+                                     (clutch-db-error
+                                      (setq started t)
+                                      (finish nil retry-err)))
+                                 (unless started
+                                   (release))))
+                           (release)
+                           (let* ((elapsed (- (float-time) start))
+                                  (moved (not (equal (cadr before)
+                                                     (clutch-db-metadata-scope connection))))
+                                  (outcome
+                                   (if (or err (eq cancelled 'confirmed))
+                                       (list :error err
+                                             :cancelled cancelled
+                                             :connection connection
+                                             :elapsed elapsed
+                                             :result-context result-context
+                                             :source-buffer source-buffer)
+                                     (unless (clutch-db-result-connection result)
+                                       (setf (clutch-db-result-connection result)
+                                             connection))
+                                     (when (clutch-db-result-columns result)
+                                       (setq result-query-p t))
+                                     (clutch--remember-execute-debug-event
+                                      connection "success" sql source-buffer
+                                      (clutch--query-debug-summary result) elapsed)
+                                     (unless result-query-p
+                                       (clutch--forget-row-identities connection))
+                                     (list :result result
+                                           :connection connection
+                                           :elapsed elapsed
+                                           :result-query-p result-query-p
+                                           :resolution-context
+                                           (and result-query-p
+                                                present-result-p
+                                                ;; A batch can return rows before switching database.
+                                                (if moved 'unknown
+                                                  (clutch--read-resolution-context connection)))
+                                           :row-identity-prep row-identity-prep
+                                           :server-pageable server-pageable
+                                           :result-context result-context
+                                           :source-buffer source-buffer
+                                           :cancelled cancelled))))
+                             ;; A batch can change database before a later statement fails.
+                             (clutch--sync-statement-metadata
+                              connection (unless (or err (eq cancelled 'confirmed)) sql)
+                              before moved)
+                             (if dispatching
+                                 (setq inline-outcome outcome)
+                               (funcall k outcome))))))
                     (condition-case err
                         (clutch--run-db-query-async
                          connection execution-sql region #'finish)

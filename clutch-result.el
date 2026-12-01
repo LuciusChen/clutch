@@ -835,14 +835,15 @@ SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
       (message "%s" text))
     buf))
 
-(defun clutch-result--run-query (sql query on-result)
+(defun clutch-result--run-query (sql query on-result &optional window)
   "Run QUERY for the current result without blocking, as statements run.
 SQL is the statement the user sees, which a failure reports.  ON-RESULT
-gets QUERY's result and its elapsed seconds in this buffer.  While QUERY
-runs, \\[clutch-cancel-query-or-quit] cancels it.  The result stays as it
-was unless QUERY succeeds before any cancel.  A buffer that holds another
-connection by the time QUERY ends shows nothing of it, not even its
-failure."
+gets QUERY's result and its elapsed seconds in this buffer.  WINDOW,
+when non-nil, is (OFFSET . LIMIT) to stream QUERY without pagination
+wrappers.  While QUERY runs, \\[clutch-cancel-query-or-quit] cancels it.
+The result stays as it was unless QUERY succeeds before any cancel.  A
+buffer that holds another connection by the time QUERY ends shows nothing
+of it, not even its failure."
   (let ((conn clutch-connection)
         (buffer (current-buffer))
         (start (float-time))
@@ -851,36 +852,40 @@ failure."
     (clutch--dispatch-query-activity
      activity
      (lambda ()
-       (unwind-protect
-           (clutch--run-db-query-async
-            conn query nil
-            (lambda (result error &optional cancelled)
-              (let ((async (not dispatching)))
-                (clutch--query-activity-reply
-                 activity conn
-                 (lambda ()
-                   (clutch--finish-query-activity
-                    activity
-                    (lambda ()
-                      (cond
-                       (error
-                        (clutch--present-statement-outcome
-                         sql conn (list :error error
-                                        :source-buffer buffer
-                                        :result-context '(:keep-result-on-error t))))
-                       ((eq cancelled 'confirmed) (message "Query cancelled"))
-                       (cancelled (message "Query cancelled (result unchanged)")))))
-                   ;; After the activity ends, so a query that ON-RESULT starts
-                   ;; counts its own time.
-                   (unless (or error cancelled)
-                     (with-current-buffer buffer
-                       (condition-case err
-                           (funcall on-result result (- (float-time) start))
-                         (user-error
-                          (if async
-                              (message "%s" (error-message-string err))
-                            (signal (car err) (cdr err))))))))))))
-         (setq dispatching nil))))))
+       (let ((handle
+              (lambda (result error &optional cancelled)
+                (let ((async (not dispatching)))
+                  (clutch--query-activity-reply
+                   activity conn
+                   (lambda ()
+                     (clutch--finish-query-activity
+                      activity
+                      (lambda ()
+                        (cond
+                         (error
+                          (clutch--present-statement-outcome
+                           sql conn (list :error error
+                                          :source-buffer buffer
+                                          :result-context '(:keep-result-on-error t))))
+                         ((eq cancelled 'confirmed) (message "Query cancelled"))
+                         (cancelled (message "Query cancelled (result unchanged)")))))
+                     ;; After the activity ends, so a query that ON-RESULT starts
+                     ;; counts its own time.
+                     (unless (or error cancelled)
+                       (with-current-buffer buffer
+                         (condition-case err
+                             (funcall on-result result (- (float-time) start))
+                           (user-error
+                            (if async
+                                (message "%s" (error-message-string err))
+                              (signal (car err) (cdr err)))))))))))))
+         (unwind-protect
+             (if window
+                 (unless (clutch--stream-page-window-async
+                          conn query (car window) (cdr window) nil handle)
+                   (clutch--run-db-query-async conn query nil handle))
+               (clutch--run-db-query-async conn query nil handle))
+           (setq dispatching nil)))))))
 
 (cl-defun clutch-result--execute-page
     (page-num &optional page-offset &key (sort nil sort-p) success-message discard-confirmed)
@@ -908,23 +913,30 @@ discarding staged changes."
     (unless discard-confirmed
       (clutch-result--confirm-discard-pending
        "Discard staged changes and change page? " "Page change cancelled"))
-    (clutch-result--run-query
-     effective-sql
-     (clutch-db-build-paged-sql
-      clutch-connection (clutch-result--effective-query (plist-get row-identity-prep :sql))
-      page-num (1+ page-size) order-by offset)
-     (lambda (result elapsed)
-       (pcase-let ((`(,rows . ,has-more)
-                    (clutch-result--split-page-lookahead-rows
-                     (clutch-db-result-rows result) page-size)))
-         (when sort-p
-           (setq clutch--sort-column (car sort)
-                 clutch--sort-descending (cdr sort)
-                 clutch--order-by order-by
-                 clutch--local-sort-original-rows nil
-                 clutch--local-sort-column-index nil))
-         (clutch-result--show-page (clutch-db-result-columns result) rows elapsed
-                                   page-num offset has-more success-message))))))
+    (let* ((identity-sql (clutch-result--effective-query (plist-get row-identity-prep :sql)))
+           (stream-window (and (not order-by)
+                               (not (clutch--unique-result-labels-p clutch--result-column-defs))
+                               (clutch-db-paged-sql-requires-unique-labels-p clutch-connection)
+                               (cons offset (1+ page-size)))))
+      (clutch-result--run-query
+       effective-sql
+       (if stream-window
+           identity-sql
+         (clutch-db-build-paged-sql
+          clutch-connection identity-sql page-num (1+ page-size) order-by offset))
+       (lambda (result elapsed)
+         (pcase-let ((`(,rows . ,has-more)
+                      (clutch-result--split-page-lookahead-rows
+                       (clutch-db-result-rows result) page-size)))
+           (when sort-p
+             (setq clutch--sort-column (car sort)
+                   clutch--sort-descending (cdr sort)
+                   clutch--order-by order-by
+                   clutch--local-sort-original-rows nil
+                   clutch--local-sort-column-index nil))
+           (clutch-result--show-page (clutch-db-result-columns result) rows elapsed
+                                     page-num offset has-more success-message)))
+       stream-window))))
 
 (defun clutch-result--show-page (columns rows elapsed page-num offset has-more
                                          &optional success-message)
@@ -1357,34 +1369,15 @@ Edit:
     (user-error "Already on first page"))
   (clutch-result--execute-page 0))
 
-(defun clutch-result--last-page-target ()
-  "Return (LAST-PAGE . LAST-OFFSET) for `clutch--page-total-rows'."
-  (let ((page-size clutch-result-max-rows))
-    (cons (max 0 (1- (ceiling clutch--page-total-rows (float page-size))))
-          (max 0 (- clutch--page-total-rows page-size)))))
-
-(defun clutch-result--on-last-page-p ()
-  "Return non-nil when the current window is already the last window."
-  (pcase-let ((`(,last-page . ,last-offset) (clutch-result--last-page-target)))
-    (and (= clutch--page-current last-page)
-         (= (or clutch--page-offset (* clutch--page-current clutch-result-max-rows))
-            last-offset))))
-
 ;;;###autoload
 (defun clutch-result-last-page ()
   "Go to the last data page.
 Counts the rows first when their total is not yet known."
   (interactive)
-  (cond
-   ((not clutch--page-total-rows)
-    (clutch-result--count-rows t))
-   ((clutch-result--on-last-page-p)
-    (user-error "Already on last page"))
-   ((and (not (clutch--unique-result-labels-p clutch--result-column-defs))
-         (clutch-db-paged-sql-requires-unique-labels-p clutch-connection))
-    (clutch-result--count-rows t))
-   (t
-    (clutch-result--load-last-page))))
+  (if clutch--page-total-rows
+      (unless (clutch-result--load-last-page)
+        (user-error "Already on last page"))
+    (clutch-result--count-rows t)))
 
 (defun clutch-result--load-last-page (&optional result elapsed discard-confirmed)
   "Show the last window unless it is already visible.
@@ -1392,8 +1385,14 @@ Use RESULT from a completed scan when available, otherwise fetch it.
 ELAPSED is the duration of that scan.  When DISCARD-CONFIRMED is non-nil,
 skip prompting again before discarding staged changes.  Return non-nil
 on a move."
-  (pcase-let ((`(,last-page . ,last-offset) (clutch-result--last-page-target)))
-    (unless (clutch-result--on-last-page-p)
+  (let* ((page-size clutch-result-max-rows)
+         (last-page (max 0 (1- (ceiling clutch--page-total-rows
+                                         (float page-size)))))
+         (last-offset (max 0 (- clutch--page-total-rows page-size))))
+    (unless (and (= clutch--page-current last-page)
+                 (= (or clutch--page-offset
+                        (* clutch--page-current page-size))
+                    last-offset))
       (if result
           (progn
             (unless discard-confirmed
@@ -1425,9 +1424,7 @@ Call THEN, when supplied, once the count is available."
     (clutch--ensure-connection)
     (clutch-result--refuse-if-moved)
     (when (and last-page
-               (or clutch--page-has-more
-                   (> clutch--page-current 0)
-                   (and clutch--page-total-rows (not (clutch-result--on-last-page-p))))
+               (or clutch--page-has-more (> clutch--page-current 0))
                (clutch-result--pending-changes-p))
       (clutch-result--confirm-discard-pending
        "Discard staged changes and change page? " "Page change cancelled")

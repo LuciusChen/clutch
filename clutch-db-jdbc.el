@@ -2019,23 +2019,35 @@ Retire the connection if a foreground fetch is in progress."
 BASE is the unpaginated SQL, OFFSET is the zero-based row offset,
 PAGE-SIZE bounds each page, and ORDER-BY is an optional sort pair.
 Compatible with all Oracle versions (9i+).  Page N (OFFSET>0) adds
-an rn column as a side effect.  A leading WITH clause stays in front,
-since Oracle rejects WITH inside an inline view."
-  (pcase-let* ((`(,with . ,main) (clutch-db-sql-split-with-clause base))
-               (inner (if order-by
-                          (format "%s ORDER BY %s %s" main
-                                  (clutch-db-escape-identifier conn (car order-by))
-                                  (cdr order-by))
-                        main)))
-    (concat with
-            (if (= offset 0)
-                (format "SELECT * FROM (%s) WHERE ROWNUM <= %d" inner page-size)
-              (format "SELECT * FROM (SELECT t.*, ROWNUM rn FROM (%s) t WHERE ROWNUM <= %d) WHERE rn > %d"
-                      inner (+ offset page-size) offset)))))
+an rn column as a side effect."
+  (let ((inner (if order-by
+                   (format "%s ORDER BY %s %s" base
+                           (clutch-db-escape-identifier conn (car order-by))
+                           (cdr order-by))
+                 base)))
+    (if (= offset 0)
+        (format "SELECT * FROM (%s) WHERE ROWNUM <= %d" inner page-size)
+      (format "SELECT * FROM (SELECT t.*, ROWNUM rn FROM (%s) t WHERE ROWNUM <= %d) WHERE rn > %d"
+              inner (+ offset page-size) offset))))
 
 (cl-defmethod clutch-db-paged-sql-requires-unique-labels-p ((conn clutch-jdbc-conn))
   "Return non-nil for Oracle JDBC CONN, whose ROWNUM wrapper rejects duplicates."
   (clutch-jdbc--oracle-conn-p conn))
+
+(cl-defmethod clutch-db-paged-sql-ambiguous-column-error-p ((conn clutch-jdbc-conn) error)
+  "Return non-nil when ERROR on Oracle JDBC CONN is ORA-00918."
+  (when (clutch-jdbc--oracle-conn-p conn)
+    (let* ((details (nth 2 error))
+           (diag (plist-get details :diag)))
+      (or (eql (plist-get diag :vendor-code) 918)
+          (string-match-p "\\bORA-00918\\b" (clutch-db--error-message error))))))
+
+(cl-defmethod clutch-db-connection-sql-dialect ((conn clutch-jdbc-conn))
+  "Return SQL dialect rules for JDBC CONN.
+MySQL-family JDBC sessions do not expose live NO_BACKSLASH_ESCAPES flags."
+  (if (clutch-jdbc--mysql-family-conn-p conn)
+      '(:backslash-escapes t :backslash-escapes-optional t :hash-comments t)
+    (cl-call-next-method)))
 
 (cl-defmethod clutch-db-build-paged-sql ((conn clutch-jdbc-conn) base-sql
                                          page-num page-size
