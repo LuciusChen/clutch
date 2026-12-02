@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.8.3 - 2026-12-02
+
+### Changed
+
+- Clutch pins JDBC agent 0.2.37. Looking up Oracle foreign keys now reads the referenced columns directly, avoiding an extra data dictionary join.
 
 ### Fixed
 

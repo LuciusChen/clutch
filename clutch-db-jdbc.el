@@ -55,13 +55,13 @@
   :type 'directory
   :group 'clutch-jdbc)
 
-(defcustom clutch-jdbc-agent-version "0.2.36"
+(defcustom clutch-jdbc-agent-version "0.2.37"
   "Version of clutch-jdbc-agent to use."
   :type 'string
   :group 'clutch-jdbc)
 
 (defcustom clutch-jdbc-agent-sha256
-  "ca23e30148f991497f21ca2a7bf2001c1b359a8f08fce76440dffaeb63f77257"
+  "736c29d31eb0615941aa5ae02174637ce04f6c64ceeb4407fd734f69b7f054f2"
   "Expected SHA-256 for the configured clutch-jdbc-agent jar.
 Set this to nil to disable checksum verification for a locally built jar."
   :type '(choice (const :tag "Disable verification" nil) string)
