@@ -352,50 +352,41 @@ The default connection delegates to public mongodb.el APIs.  When PARAMS select
     (signal 'clutch-db-error
             (list (format "Expected `%c' in MongoDB expression" char)))))
 
+(defun clutch-mongodb--mql-read-items (reader close read-item error-text)
+  "Read comma-separated items from READER through CLOSE.
+READ-ITEM consumes one item.  Signal ERROR-TEXT for a missing delimiter."
+  (let (items)
+    (clutch-mongodb--mql-skip-space reader)
+    (while (not (eq (clutch-mongodb--mql-peek reader) close))
+      (push (funcall read-item reader) items)
+      (clutch-mongodb--mql-skip-space reader)
+      (unless (eq (clutch-mongodb--mql-peek reader) close)
+        (unless (eq (clutch-mongodb--mql-read reader) ?,)
+          (signal 'clutch-db-error (list error-text)))
+        (clutch-mongodb--mql-skip-space reader)))
+    (clutch-mongodb--mql-read reader)
+    (nreverse items)))
+
 (defun clutch-mongodb--mql-parse-object (reader)
   "Parse a MongoDB document literal from READER."
-  (let (pairs done)
-    (clutch-mongodb--mql-expect reader ?{)
-    (while (not done)
-      (clutch-mongodb--mql-skip-space reader)
-      (if (eq (clutch-mongodb--mql-peek reader) ?})
-          (progn
-            (clutch-mongodb--mql-read reader)
-            (setq done t))
-        (let ((key (if (memq (clutch-mongodb--mql-peek reader) '(?\" ?\'))
-                       (clutch-mongodb--mql-parse-string reader)
-                     (clutch-mongodb--mql-parse-identifier reader))))
-          (clutch-mongodb--mql-expect reader ?:)
-          (push (cons key (clutch-mongodb--mql-parse-value reader))
-                pairs)
-          (clutch-mongodb--mql-skip-space reader)
-          (pcase (clutch-mongodb--mql-peek reader)
-            (?, (clutch-mongodb--mql-read reader))
-            (?} nil)
-            (_
-             (signal 'clutch-db-error
-                     (list "Expected `,' or `}' in MongoDB document")))))))
-    (mongodb-document (nreverse pairs))))
+  (clutch-mongodb--mql-expect reader ?{)
+  (mongodb-document
+   (clutch-mongodb--mql-read-items
+    reader ?}
+    (lambda (r)
+      (let ((key (if (memq (clutch-mongodb--mql-peek r) '(?\" ?\'))
+                     (clutch-mongodb--mql-parse-string r)
+                   (clutch-mongodb--mql-parse-identifier r))))
+        (clutch-mongodb--mql-expect r ?:)
+        (cons key (clutch-mongodb--mql-parse-value r))))
+    "Expected `,' or `}' in MongoDB document")))
 
 (defun clutch-mongodb--mql-parse-array (reader)
   "Parse a MongoDB array literal from READER."
-  (let (values done)
-    (clutch-mongodb--mql-expect reader ?\[)
-    (while (not done)
-      (clutch-mongodb--mql-skip-space reader)
-      (if (eq (clutch-mongodb--mql-peek reader) ?\])
-          (progn
-            (clutch-mongodb--mql-read reader)
-            (setq done t))
-        (push (clutch-mongodb--mql-parse-value reader) values)
-        (clutch-mongodb--mql-skip-space reader)
-        (pcase (clutch-mongodb--mql-peek reader)
-          (?, (clutch-mongodb--mql-read reader))
-          (?\] nil)
-          (_
-           (signal 'clutch-db-error
-                   (list "Expected `,' or `]' in MongoDB array"))))))
-    (vconcat (nreverse values))))
+  (clutch-mongodb--mql-expect reader ?\[)
+  (vconcat (clutch-mongodb--mql-read-items
+            reader ?\] #'clutch-mongodb--mql-parse-value
+            "Expected `,' or `]' in MongoDB array")))
 
 (defun clutch-mongodb--mql-parse-constructor (name reader)
   "Parse constructor NAME from READER."
@@ -447,25 +438,9 @@ The default connection delegates to public mongodb.el APIs.  When PARAMS select
     (_ (clutch-mongodb--mql-parse-identifier-value reader))))
 
 (defun clutch-mongodb--mql-parse-args-until-end (reader end-char)
-  "Parse comma-separated args in READER until END-CHAR."
-  (let (args done)
-    (while (not done)
-      (clutch-mongodb--mql-skip-space reader)
-      (if (eq (clutch-mongodb--mql-peek reader) end-char)
-          (progn
-            (clutch-mongodb--mql-read reader)
-            (setq done t))
-        (push (clutch-mongodb--mql-parse-value reader) args)
-        (clutch-mongodb--mql-skip-space reader)
-        (cond
-         ((eq (clutch-mongodb--mql-peek reader) ?,)
-          (clutch-mongodb--mql-read reader))
-         ((eq (clutch-mongodb--mql-peek reader) end-char)
-          nil)
-         (t
-          (signal 'clutch-db-error
-                  (list "Expected `,' or closing delimiter in MongoDB arguments"))))))
-    (nreverse args)))
+  "Read arguments in READER through END-CHAR."
+  (clutch-mongodb--mql-read-items reader end-char #'clutch-mongodb--mql-parse-value
+                                 "Expected `,' or closing delimiter in MongoDB arguments"))
 
 (defun clutch-mongodb--split-statements (code)
   "Split MongoDB CODE on top-level semicolons."
@@ -478,31 +453,16 @@ The default connection delegates to public mongodb.el APIs.  When PARAMS select
     (while (< index (length code))
       (let ((char (aref code index)))
         (cond
-         (escape
-          (setq escape nil)
-          (cl-incf index))
-         ((and quote (eq char ?\\))
-          (setq escape t)
-          (cl-incf index))
-         (quote
-          (when (eq char quote)
-            (setq quote nil))
-          (cl-incf index))
-         ((memq char '(?\" ?\'))
-          (setq quote char)
-          (cl-incf index))
-         ((memq char '(?\( ?{ ?\[))
-          (cl-incf depth)
-          (cl-incf index))
-         ((memq char '(?\) ?} ?\]))
-          (cl-decf depth)
-          (cl-incf index))
+         (escape (setq escape nil))
+         ((and quote (eq char ?\\)) (setq escape t))
+         (quote (when (eq char quote) (setq quote nil)))
+         ((memq char '(?\" ?\')) (setq quote char))
+         ((memq char '(?\( ?{ ?\[)) (cl-incf depth))
+         ((memq char '(?\) ?} ?\])) (cl-decf depth))
          ((and (eq char ?\;) (zerop depth))
           (push (string-trim (substring code start index)) parts)
-          (setq start (1+ index))
-          (cl-incf index))
-         (t
-          (cl-incf index)))))
+          (setq start (1+ index))))
+        (cl-incf index)))
     (push (string-trim (substring code start)) parts)
     (seq-filter (lambda (part) (not (string-empty-p part)))
                 (nreverse parts))))
@@ -515,96 +475,82 @@ The default connection delegates to public mongodb.el APIs.  When PARAMS select
     (cons (clutch-mongodb--mql-parse-args-until-end reader ?\))
           (1- (clutch-mongodb--mql-reader-pos reader)))))
 
-(defun clutch-mongodb--parse-method-call (text pos collection)
-  "Parse a collection method call in TEXT at POS for COLLECTION."
-  (unless (and (< pos (length text))
-               (eq (aref text pos) ?.))
-    (signal 'clutch-db-error
-            (list "Expected MongoDB collection method call")))
-  (let* ((method-start (1+ pos))
-         (open (and (string-match "[[:space:]]*(" text method-start)
-                    (1- (match-end 0))))
-         method args close chain)
+(defun clutch-mongodb--read-method (reader chained)
+  "Read a dot, method name and arguments from READER.
+CHAINED identifies a suffix following the collection method."
+  (unless (eq (clutch-mongodb--mql-read reader) ?.)
+    (signal 'clutch-db-error (list (if chained "Unsupported MongoDB helper chain"
+                                    "Expected MongoDB collection method call"))))
+  (let* ((text (clutch-mongodb--mql-reader-text reader))
+         (start (clutch-mongodb--mql-reader-pos reader))
+         (open (string-match "(" text start)))
     (unless open
-      (signal 'clutch-db-error
-              (list "Expected MongoDB collection method arguments")))
-    (setq method (string-trim (substring text method-start open)))
-    (pcase-let ((`(,parsed-args . ,close-pos)
-                 (clutch-mongodb--parse-call-args text open)))
-      (setq args parsed-args
-            close close-pos))
-    (setq chain (clutch-mongodb--parse-helper-chain
-                 (substring text (1+ close)) method))
-    (list :collection collection :method method :args args :chain chain)))
+      (signal 'clutch-db-error (list (if chained "Expected MongoDB chained helper arguments"
+                                      "Expected MongoDB collection method arguments"))))
+    (setf (clutch-mongodb--mql-reader-pos reader) (1+ open))
+    (cons (string-trim (substring text start open))
+          (clutch-mongodb--mql-parse-args-until-end reader ?\)))))
 
-(defun clutch-mongodb--parse-helper-chain (text collection-method)
-  "Parse helper chain suffix TEXT supported by COLLECTION-METHOD."
-  (let ((tail (string-trim text))
-        (allowed-methods
-         (pcase collection-method
-           ("find" '("sort" "skip" "limit" "maxTimeMS"
-                     "allowDiskUse" "explain"))
-           ("aggregate" '("maxTimeMS" "allowDiskUse" "explain"))))
-        chain)
-    (while (not (string-empty-p tail))
-      (unless (string-prefix-p "." tail)
-        (signal 'clutch-db-error
-                (list "Unsupported MongoDB helper chain")))
-      (let* ((method-start 1)
-             (open (and (string-match "[[:space:]]*(" tail method-start)
-                        (1- (match-end 0)))))
-        (unless open
+(defun clutch-mongodb--parse-method-call (text pos collection)
+  "Parse a collection method and its chain in TEXT at POS for COLLECTION."
+  (let* ((reader (make-clutch-mongodb--mql-reader :text text :pos pos))
+         (call (clutch-mongodb--read-method reader nil))
+         (collection-method (car call))
+         (allowed-methods
+          (pcase collection-method
+            ("find" '("sort" "skip" "limit" "maxTimeMS" "allowDiskUse" "explain"))
+            ("aggregate" '("maxTimeMS" "allowDiskUse" "explain"))))
+         chain)
+    (clutch-mongodb--mql-skip-space reader)
+    (while (not (clutch-mongodb--mql-end-p reader))
+      (pcase-let ((`(,method . ,args) (clutch-mongodb--read-method reader t)))
+        (unless (member method allowed-methods)
           (signal 'clutch-db-error
-                  (list "Expected MongoDB chained helper arguments")))
-        (let ((method (string-trim (substring tail method-start open))))
-          (pcase-let ((`(,args . ,close)
-                       (clutch-mongodb--parse-call-args tail open)))
-            (unless (member method allowed-methods)
-              (signal 'clutch-db-error
-                      (list (format "Unsupported MongoDB %s() chain helper: %s"
-                                    collection-method method))))
-            (pcase method
-              ((or "limit" "skip")
-               (unless (and (= (length args) 1)
-                            (integerp (car args)))
-                 (signal 'clutch-db-error
-                         (list (format "%s() expects one integer argument"
-                                       method))))
-               (push (cons method (car args)) chain))
-              ("maxTimeMS"
-               (unless (= (length args) 1)
-                 (signal 'clutch-db-error
-                         (list (format "%s() expects one integer argument"
-                                       method))))
-               (push (cons method
-                           (clutch-mongodb--mql-nonnegative-integer-arg
-                            (car args)
-                            method))
-                     chain))
-              ("allowDiskUse"
-               (push (cons method
-                           (clutch-mongodb--mql-boolean-option-arg
-                            args
-                            method))
-                     chain))
-              ("sort"
-               (unless (and (= (length args) 1)
-                            (mongodb-document-p (car args)))
-                 (signal 'clutch-db-error
-                         (list "sort() expects one document argument")))
-               (push (cons method (car args)) chain))
-              ("explain"
-               (unless (<= (length args) 1)
-                 (signal 'clutch-db-error
-                         (list "explain() expects optional verbosity")))
-               (unless (or (null args)
-                           (stringp (car args))
-                           (memq (car args) '(t :false)))
-                 (signal 'clutch-db-error
-                         (list "explain() verbosity must be a string or boolean")))
-               (push (cons method (car args)) chain)))
-            (setq tail (string-trim (substring tail (1+ close))))))))
-    (nreverse chain)))
+                  (list (format "Unsupported MongoDB %s() chain helper: %s"
+                                collection-method method))))
+        (pcase method
+          ((or "limit" "skip")
+           (unless (and (= (length args) 1)
+                        (integerp (car args)))
+             (signal 'clutch-db-error
+                     (list (format "%s() expects one integer argument"
+                                   method))))
+           (push (cons method (car args)) chain))
+          ("maxTimeMS"
+           (unless (= (length args) 1)
+             (signal 'clutch-db-error
+                     (list (format "%s() expects one integer argument"
+                                   method))))
+           (push (cons method
+                       (clutch-mongodb--mql-nonnegative-integer-arg
+                        (car args)
+                        method))
+                 chain))
+          ("allowDiskUse"
+           (push (cons method
+                       (clutch-mongodb--mql-boolean-option-arg
+                        args
+                        method))
+                 chain))
+          ("sort"
+           (unless (and (= (length args) 1)
+                        (mongodb-document-p (car args)))
+             (signal 'clutch-db-error
+                     (list "sort() expects one document argument")))
+           (push (cons method (car args)) chain))
+          ("explain"
+           (unless (<= (length args) 1)
+             (signal 'clutch-db-error
+                     (list "explain() expects optional verbosity")))
+           (unless (or (null args)
+                       (stringp (car args))
+                       (memq (car args) '(t :false)))
+             (signal 'clutch-db-error
+                     (list "explain() verbosity must be a string or boolean")))
+           (push (cons method (car args)) chain))))
+      (clutch-mongodb--mql-skip-space reader))
+    (list :collection collection :method collection-method :args (cdr call)
+          :chain (nreverse chain))))
 
 (defun clutch-mongodb--options-from-chain (chain methods)
   "Return MongoDB command option pairs parsed from CHAIN for METHODS."
@@ -870,31 +816,18 @@ CHAIN contains parsed cursor helper calls, when present."
   (when-let* ((statements (clutch-mongodb--split-statements query)))
     (clutch-mongodb--parse-db-call (car (last statements)))))
 
-(defun clutch-mongodb--find-document-key (value key)
-  "Return the first value for KEY found recursively in MongoDB VALUE."
+(defun clutch-mongodb--find-document-key (value key &optional accept)
+  "Find the first non-nil value for KEY in MongoDB VALUE matching ACCEPT."
   (cond
-   ((or (mongodb-document-p value)
-        (clutch-mongodb--alist-p value))
-    (or (cdr (assoc key (clutch-mongodb--document-elements value)))
-        (cl-loop for pair in (clutch-mongodb--document-elements value)
-                 thereis (clutch-mongodb--find-document-key (cdr pair) key))))
+   ((or (mongodb-document-p value) (clutch-mongodb--alist-p value))
+    (let* ((pairs (clutch-mongodb--document-elements value))
+           (found (cdr (assoc key pairs))))
+      (or (and found (or (null accept) (funcall accept found)) found)
+          (cl-loop for pair in pairs
+                   thereis (clutch-mongodb--find-document-key (cdr pair) key accept)))))
    ((vectorp value)
     (cl-loop for item across value
-             thereis (clutch-mongodb--find-document-key item key)))))
-
-(defun clutch-mongodb--document-has-value-p (value key expected)
-  "Return non-nil if VALUE has recursive KEY equal to EXPECTED."
-  (cond
-   ((or (mongodb-document-p value)
-        (clutch-mongodb--alist-p value))
-    (or (equal (cdr (assoc key (clutch-mongodb--document-elements value)))
-               expected)
-        (cl-loop for pair in (clutch-mongodb--document-elements value)
-                 thereis (clutch-mongodb--document-has-value-p
-                          (cdr pair) key expected))))
-   ((vectorp value)
-    (cl-loop for item across value
-             thereis (clutch-mongodb--document-has-value-p item key expected)))))
+             thereis (clutch-mongodb--find-document-key item key accept)))))
 
 (defun clutch-mongodb--explain-summary (explain)
   "Return a compact JSON-ready summary for MongoDB EXPLAIN output."
@@ -911,8 +844,8 @@ CHAIN contains parsed cursor helper calls, when present."
           `(("winningStage" . ,winning-stage)
             ,(when index-name
                `("indexName" . ,index-name))
-            ("collectionScan" . ,(if (clutch-mongodb--document-has-value-p
-                                      explain "stage" "COLLSCAN")
+            ("collectionScan" . ,(if (clutch-mongodb--find-document-key
+                                  explain "stage" (lambda (stage) (equal stage "COLLSCAN")))
                                      t
                                    :false))
             ,(when-let* ((value (clutch-mongodb--find-document-key
