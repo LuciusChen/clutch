@@ -526,14 +526,6 @@ A single BASE-TABLE star can also occur among other items."
            (= char ?_)
            (= char ?$))))
 
-(defun clutch--row-identity-skip-space (sql pos)
-  "Return position after whitespace in SQL starting at POS."
-  (let ((len (length sql)))
-    (while (and (< pos len)
-                (memq (aref sql pos) '(?\s ?\t ?\r ?\n)))
-      (cl-incf pos))
-    pos))
-
 (defun clutch--row-identity-looking-at-keyword-p (sql pos keyword)
   "Return non-nil for KEYWORD as a token at POS in SQL."
   (let* ((len (length sql))
@@ -549,16 +541,16 @@ A single BASE-TABLE star can also occur among other items."
 DIALECT supplies lexical rules for literals and comments."
   (when-let* ((close-pos (clutch-db-sql-matching-paren-position
                           sql open-pos dialect)))
-    (let ((pos (clutch--row-identity-skip-space sql (1+ close-pos))))
+    (let ((pos (clutch-db-sql--skip-space sql (1+ close-pos))))
       (when (clutch--row-identity-looking-at-keyword-p sql pos "FILTER")
-        (setq pos (clutch--row-identity-skip-space
+        (setq pos (clutch-db-sql--skip-space
                    sql (+ pos (length "FILTER"))))
         (when (and (< pos (length sql))
                    (= (aref sql pos) ?\())
           (when-let* ((filter-close
                        (clutch-db-sql-matching-paren-position
                         sql pos dialect)))
-            (setq pos (clutch--row-identity-skip-space
+            (setq pos (clutch-db-sql--skip-space
                        sql (1+ filter-close))))))
       (clutch--row-identity-looking-at-keyword-p sql pos "OVER"))))
 
@@ -581,7 +573,7 @@ DIALECT supplies lexical rules for literals and comments."
                   (let ((char (aref select-list pos)))
                     (cond
                      ((= char ?\()
-                      (let ((inner (clutch--row-identity-skip-space
+                      (let ((inner (clutch-db-sql--skip-space
                                     select-list (1+ pos))))
                         (if (or (clutch--row-identity-looking-at-keyword-p
                                  select-list inner "SELECT")
@@ -599,7 +591,7 @@ DIALECT supplies lexical rules for literals and comments."
                                      (aref select-list pos)))
                           (cl-incf pos))
                         (let* ((ident (upcase (substring select-list ident-start pos)))
-                               (call-pos (clutch--row-identity-skip-space
+                               (call-pos (clutch-db-sql--skip-space
                                           select-list pos)))
                           (when (and (member ident clutch--row-identity-aggregate-functions)
                                      (< call-pos len)

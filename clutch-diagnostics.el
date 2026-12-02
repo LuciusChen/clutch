@@ -508,12 +508,10 @@ EXTRA-CONTEXT is merged into the diagnostic context when non-nil."
   "Store the failed SQL execution details for BUFFER.
 CONNECTION, SQL and ERR describe the failed query.
 EXTRA-CONTEXT is merged into the diagnostic context when non-nil."
-  (when (buffer-live-p buffer)
-    (clutch--remember-problem-record
-     :buffer buffer
-     :connection connection
-     :problem (clutch--make-buffer-query-error-details
-               connection sql err extra-context))))
+  (let ((problem (clutch--make-buffer-query-error-details connection sql err extra-context)))
+    (if (buffer-live-p buffer)
+        (clutch--remember-problem-record :buffer buffer :connection connection :problem problem)
+      (clutch--redact-problem-data problem))))
 
 (defun clutch--remember-query-error
     (buffer connection op sql err &optional context)
@@ -521,15 +519,9 @@ EXTRA-CONTEXT is merged into the diagnostic context when non-nil."
 SQL is the generated statement and ERR is the original condition.
 Optional CONTEXT is merged into the stored problem and debug event.
 Return `(MESSAGE . SUMMARY)' for the failure."
-  (let* ((problem (or (clutch--remember-buffer-query-error-details
-                       buffer connection sql err context)
-                      (clutch--redact-problem-data
-                       (clutch--make-buffer-query-error-details
-                        connection sql err context))))
-         (message (or (plist-get (plist-get problem :diag) :raw-message)
-                      (clutch--redact-diagnostic-urls (clutch-db--error-message err))))
-         (summary (or (plist-get problem :summary)
-                      (clutch--humanize-db-error message))))
+  (let* ((problem (clutch--remember-buffer-query-error-details buffer connection sql err context))
+         (message (plist-get (plist-get problem :diag) :raw-message))
+         (summary (plist-get problem :summary)))
     (when clutch-debug-mode
       (clutch--remember-debug-event
        :buffer buffer

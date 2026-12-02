@@ -172,7 +172,9 @@ reused through `clutch--statement-breaks-after-edit'."
 BOUNDS, when non-nil, is the already computed statement range."
   (pcase-let* ((`(,beg . ,end) (or bounds (clutch--statement-bounds)))
                (tick (buffer-chars-modified-tick))
-               (text (buffer-substring-no-properties beg end))
+               (text (if (and (= beg (point-min)) (= end (point-max)))
+                         (car (clutch--statement-scan))
+                       (buffer-substring-no-properties beg end)))
                (from-sources (clutch--sql-from-source-positions text))
                (`(,found . ,aliases)
                 (clutch--extract-tables-and-aliases
@@ -185,6 +187,7 @@ BOUNDS, when non-nil, is the already computed statement range."
           :restriction-end (point-max)
           :beg beg
           :end end
+          :text text
           :statement-tables statement-tables
           :statement-aliases aliases
           :from-sources from-sources
@@ -192,8 +195,10 @@ BOUNDS, when non-nil, is the already computed statement range."
           (cl-loop for (start . finish) in (clutch--completion-query-regions text)
                    collect
                    (list start finish
-                         (clutch--completion-query-sources
-                          (substring text start finish) output-plans))))))
+                         (if (and (zerop start) (= finish (length text)))
+                             (clutch--completion-query-sources text output-plans from-sources)
+                           (clutch--completion-query-sources
+                            (substring text start finish) output-plans)))))))
 
 (defun clutch--tables-in-query-cache-entry (schema)
   "Return the cache entry for table analysis on SCHEMA, refreshing if needed."
@@ -385,7 +390,7 @@ none when point is outside every SELECT."
                              (plist-get entry :query-scopes)))))
 
 (defconst clutch--sql-source-alias-regexp
-  (concat "[ \t\n\r]+\\(?:as[ \t\n\r]+\\)?"
+  (concat "\\(?:as[ \t\n\r]+\\)?"
           "\\(\"\\(?:[^\"]\\|\"\"\\)+\"\\|`\\(?:[^`]\\|``\\)+`\\|[[:alnum:]_$#]+\\)")
   "Regexp for what may be the alias after a FROM source, as group 1.
 See `clutch--sql-source-alias-p' for whether it is one.")
@@ -403,6 +408,21 @@ It is TOKEN unquoted, carrying TOKEN itself for `clutch--sql-names-alias-p'
 and for insertion."
   (propertize (clutch-db-sql--unquote-identifier token)
               'clutch--sql-identifier (cons 'sql token)))
+
+(defun clutch--sql-source-alias-at (text masked pos end)
+  "Read the explicit alias following POS before END in MASKED.
+Return (NAME . NEXT); NAME carries its original token and offset in TEXT."
+  (when-let* ((start (clutch-db-sql--skip-space masked pos end))
+              ((< pos start end))
+              ((eq start (string-match clutch--sql-source-alias-regexp masked start)))
+              (beg (match-beginning 1))
+              ((< beg end))
+              (next (match-end 0))
+              (token (match-string 1 text))
+              ((clutch--sql-source-alias-p token)))
+    (let ((name (clutch--sql-alias-name token)))
+      (put-text-property 0 (length name) 'clutch--sql-position beg name)
+      (cons name next))))
 
 (defun clutch--sql-alias-token (name)
   "Return NAME as the statement wrote it.
@@ -478,16 +498,9 @@ MASKED preserves positions in SQL.  OUTPUT-PLANS shares derived SELECTs."
          (depth 0)
          alias source)
     (cl-labels ((read-alias ()
-                  (let ((next (clutch-db-sql--skip-blank masked pos)))
-                    (when (and (< pos next len) (/= (aref masked next) ?\))
-                               (eq pos (string-match clutch--sql-source-alias-regexp masked pos)))
-                      (let ((end (match-end 0)) (beg (match-beginning 1))
-                            (token (match-string 1 sql)))
-                        (when (clutch--sql-source-alias-p token)
-                          (setq alias (clutch--sql-alias-name token)
-                                next (clutch-db-sql--skip-blank masked end))
-                          (put-text-property 0 (length alias) 'clutch--sql-position beg alias))))
-                    (setq pos next))))
+                  (when-let* ((hit (clutch--sql-source-alias-at sql masked pos len)))
+                    (setq alias (car hit) pos (cdr hit)))
+                  (setq pos (clutch-db-sql--skip-blank masked pos))))
       ;; Read a grouped table from left to right, consuming each alias at
       ;; the level where it is written: ((t AS a)) and ((t) AS a).
       (while (and (< pos len) (= (aref masked pos) ?\())
@@ -518,14 +531,15 @@ MASKED preserves positions in SQL.  OUTPUT-PLANS shares derived SELECTs."
           (setq source '(output)))
         (cons alias source)))))
 
-(defun clutch--completion-query-sources (sql output-plans)
+(cl-defun clutch--completion-query-sources
+    (sql output-plans &optional (from-sources (clutch--sql-from-source-positions sql)))
   "Return (ALIAS . SOURCE) pairs for the outer FROM list of SQL.
 SOURCE is a table token or (output . PLAN) for a derived SELECT.
-OUTPUT-PLANS shares parsed subquery outputs during this statement analysis."
+Reuse parsed subqueries in OUTPUT-PLANS and source positions in FROM-SOURCES."
   (let ((masked (clutch-db-sql-mask-literal-or-comment
                  sql (clutch-db-connection-sql-dialect clutch-connection)))
         (case-fold-search t))
-    (cl-loop for (start . depth) in (clutch--sql-from-source-positions sql)
+    (cl-loop for (start . depth) in from-sources
              for source = (and (zerop depth)
                                (clutch--completion-read-source sql masked start output-plans))
              when source collect source)))
@@ -645,13 +659,9 @@ FROM-SOURCES, when supplied, reuses source positions from the statement cache."
                          (clutch-db-sql-table-name (cdr name)))))
             (push table tables)
             (setq pos (car name))
-            (when (and keyword
-                       (eq pos (string-match clutch--sql-source-alias-regexp masked pos))
-                       (< (match-beginning 1) end))
-              (let ((token (match-string 1 text)) (after (match-end 0)))
-                (when (clutch--sql-source-alias-p token)
-                  (push (cons (clutch--sql-alias-name token) table) aliases)
-                  (setq pos after))))))))
+            (when-let* ((hit (and keyword (clutch--sql-source-alias-at text masked pos end))))
+              (push (cons (car hit) table) aliases)
+              (setq pos (cdr hit)))))))
     (cons (nreverse tables) (nreverse aliases))))
 
 
@@ -663,7 +673,7 @@ the sources of nested queries are not its own.  Outside every SELECT, it is
 point's top-level set-operation branch."
   (let* ((entry (clutch--tables-in-query-cache-entry schema))
          (stmt-beg (plist-get entry :beg))
-         (text (buffer-substring-no-properties stmt-beg (plist-get entry :end)))
+         (text (plist-get entry :text))
          (scope (car (clutch--completion-query-scopes entry)))
          (range (and (not scope)
                      (clutch--toplevel-union-branch-range text (- (point) stmt-beg)))))
@@ -695,14 +705,11 @@ visible from inside expressions."
 (defun clutch--source-end (masked start)
   "Return the end of the source beginning at START in MASKED, or nil.
 A source is a table name or a parenthesized subquery."
-  ;; Both patterns match at once, empty if need be, so nothing searches ahead.
-  (string-match "[ \t\n\r]*" masked start)
-  (let ((pos (match-end 0)))
+  (let ((pos (clutch-db-sql--skip-blank masked start)))
     (if (eq (and (< pos (length masked)) (aref masked pos)) ?\()
-        (clutch-db-sql-scan-code
-         masked pos nil
-         (lambda (close ch depth) (and (eq ch ?\)) (= depth 1) (1+ close)))
-         (clutch-db-connection-sql-dialect clutch-connection) "()")
+        (when-let* ((close (clutch-db-sql-matching-paren-position
+                            masked pos (clutch-db-connection-sql-dialect clutch-connection))))
+          (1+ close))
       (car (clutch--sql-read-name masked pos t)))))
 
 (defun clutch--find-alias-in-range (text masked alias stmt-beg search-beg search-end)
@@ -718,14 +725,9 @@ Returns the buffer position (offset by STMT-BEG), or nil."
                    ((<= search-beg start))
                    ((< start search-end))
                    (source-end (clutch--source-end masked start))
-                   ((string-match clutch--sql-source-alias-regexp
-                                  masked source-end))
-                   ((= (match-beginning 0) source-end))
-                   ((< (match-beginning 0) search-end))
-                   (token (match-string 1 text))
-                   ((clutch--sql-source-alias-p token))
-                   ((clutch--sql-names-alias-p token alias)))
-         (+ stmt-beg (match-beginning 1))))
+                   (hit (clutch--sql-source-alias-at text masked source-end search-end))
+                   ((clutch--sql-names-alias-p (car hit) alias)))
+         (+ stmt-beg (get-text-property 0 'clutch--sql-position (car hit)))))
      (clutch--sql-from-source-positions text '("UPDATE" "INTO")))))
 
 (defun clutch--find-alias-definition-position (alias)
@@ -745,9 +747,8 @@ around point searched."
         (when-let* ((pos (get-text-property 0 'clutch--sql-position
                                             (cdr found))))
           (+ (plist-get entry :beg) (car found) pos))
-      (let* ((bounds (clutch--statement-bounds))
-             (stmt-beg (car bounds))
-             (text (buffer-substring-no-properties stmt-beg (cdr bounds)))
+      (let* ((stmt-beg (plist-get entry :beg))
+             (text (plist-get entry :text))
              (masked (clutch-db-sql-mask-literal-or-comment
                       text (clutch-db-connection-sql-dialect clutch-connection)))
              (outer (clutch--toplevel-union-branch-range

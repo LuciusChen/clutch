@@ -372,14 +372,12 @@ A backend registering explicit `:sql-dialect' rules wins; everything else
 derives its rules from the registered `sql-mode' product.  The override
 serves engines whose lexical rules have no product equivalent, such as
 ClickHouse and Snowflake, differ from their product's, such as Redshift,
-or change at runtime, such as MySQL's NO_BACKSLASH_ESCAPES mode.")
-
-(cl-defmethod clutch-db-connection-sql-dialect ((conn t))
-  "Return the registered `clutch-db-sql-dialect' rules for CONN, or nil."
-  (when-let* ((backend (and conn (clutch-db-backend-key conn)))
-              (features (clutch-backend-feature backend)))
-    (or (plist-get features :sql-dialect)
-        (clutch-db-sql-dialect (plist-get features :sql-product)))))
+or change at runtime, such as MySQL's NO_BACKSLASH_ESCAPES mode."
+  (:method ((conn t))
+    (when-let* ((backend (and conn (clutch-db-backend-key conn)))
+                (features (clutch-backend-feature backend)))
+      (or (plist-get features :sql-dialect)
+          (clutch-db-sql-dialect (plist-get features :sql-product))))))
 
 (defun clutch-db-sql-skip-literal-or-comment (sql pos &optional identifiers dialect)
   "If POS in SQL is at a string literal or comment, return position past it.
@@ -835,11 +833,16 @@ need their statement starts computed."
                 before)
         (cons (or start 0) (or (car breaks) (length text)))))))
 
+(defun clutch-db-sql--skip-space (text pos &optional end)
+  "Skip whitespace from POS in TEXT up to END, leaving comments intact."
+  (let ((end (or end (length text))))
+    (while (and (< pos end) (memq (aref text pos) '(?\s ?\t ?\r ?\n)))
+      (cl-incf pos))
+    pos))
+
 (defun clutch-db-sql--trim-bounds (text beg end)
   "Return non-whitespace bounds in TEXT between BEG and END, or nil."
-  (while (and (< beg end)
-              (memq (aref text beg) '(?\s ?\t ?\r ?\n)))
-    (cl-incf beg))
+  (setq beg (clutch-db-sql--skip-space text beg end))
   (while (and (< beg end)
               (memq (aref text (1- end)) '(?\s ?\t ?\r ?\n)))
     (cl-decf end))
@@ -1567,66 +1570,42 @@ SQL Server rejects WITH inside a derived table."
 
 (cl-defgeneric clutch-db-init-connection (conn)
   "Perform post-connect initialization on CONN.
-For example, SET NAMES utf8mb4 on MySQL.")
-
-(cl-defmethod clutch-db-init-connection ((_conn t))
-  "Default: no post-connect initialization is needed."
-  nil)
+For example, SET NAMES utf8mb4 on MySQL."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-backend-key (conn)
-  "Return the registered backend key for CONN, or nil when unknown.")
-
-(cl-defmethod clutch-db-backend-key ((_conn t))
-  "Fallback implementation for opaque connection objects."
-  nil)
+  "Return the registered backend key for CONN, or nil when unknown."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-manual-commit-p (conn)
-  "Return non-nil when CONN is in manual-commit mode.")
-
-(cl-defmethod clutch-db-manual-commit-p ((_conn t))
-  "Fallback implementation for backends without manual-commit mode."
-  nil)
+  "Return non-nil when CONN is in manual-commit mode."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-manual-commit-supported-p (conn)
-  "Return non-nil when CONN supports Clutch-managed manual commit.")
-
-(cl-defmethod clutch-db-manual-commit-supported-p ((_conn t))
-  "Fallback implementation for backends without manual-commit support."
-  nil)
+  "Return non-nil when CONN supports Clutch-managed manual commit."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-transaction-open-p (conn)
   "Return t when CONN's server reported an open transaction, nil when not.
 The report came with the reply to the last statement that succeeded.
-Return `unknown' when the backend cannot tell.")
-
-(cl-defmethod clutch-db-transaction-open-p ((_conn t))
-  "Return `unknown', as the backend reports no transaction status."
-  'unknown)
+Return `unknown' when the backend cannot tell."
+  (:method ((_conn t)) 'unknown))
 
 (cl-defgeneric clutch-db-commit (conn)
   "Finish the current transaction on CONN.
 Return `rolled-back' when the backend had to roll back an already failed
 transaction instead of committing it.  Other successful commits may return
-any value except `rolled-back'.")
-
-(cl-defmethod clutch-db-commit ((_conn t))
-  "Fallback implementation for backends without explicit commit support."
-  nil)
+any value except `rolled-back'."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-rollback (conn)
-  "Roll back the current transaction on CONN.")
-
-(cl-defmethod clutch-db-rollback ((_conn t))
-  "Fallback implementation for backends without explicit rollback support."
-  nil)
+  "Roll back the current transaction on CONN."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-set-auto-commit (conn auto-commit)
   "Set CONN's auto-commit mode.
-AUTO-COMMIT non-nil enables auto-commit; nil enables manual-commit.")
-
-(cl-defmethod clutch-db-set-auto-commit ((_conn t) _auto-commit)
-  "Signal unsupported runtime auto-commit toggling for this backend."
-  (user-error "Manual commit is not supported by this connection"))
+AUTO-COMMIT non-nil enables auto-commit; nil enables manual-commit."
+  (:method ((_conn t) _auto-commit) (user-error "Manual commit is not supported by this connection")))
 
 (defun clutch-db--signal-batch-outcome-uncertain
     (phase original-error &optional recovery-error)
@@ -1736,52 +1715,34 @@ performed by FUNCTION when it signals and preserve the selected transaction
 mode.  A backend that cannot restore its original session mode after a known
 outcome may signal `clutch-db-session-restore-error' with an `:outcome' of
 `committed' or `rolled-back'.  An unknown commit outcome or failed recovery
-signals `clutch-db-batch-outcome-uncertain'.")
-
-(cl-defmethod clutch-db-call-with-atomic-batch ((_conn t) _function)
-  "Reject atomic mutation batches on unsupported connections."
-  (user-error "Atomic mutation submission is not supported by this connection"))
+signals `clutch-db-batch-outcome-uncertain'."
+  (:method ((_conn t) _function) (user-error "Atomic mutation submission is not supported by this connection")))
 
 (cl-defgeneric clutch-db-schema-transaction-effect (conn sql)
   "Return dirty-cache effect for successful schema SQL on CONN.
 SQL is known to affect schema metadata.  Return `dirty' when the SQL leaves
 uncommitted work, `clear' when it commits the transaction, or nil when the
-backend should preserve the current dirty state.")
-
-(cl-defmethod clutch-db-schema-transaction-effect ((_conn t) _sql)
-  "Preserve dirty state for backends without declared DDL transaction semantics."
-  nil)
+backend should preserve the current dirty state."
+  (:method ((_conn t) _sql) nil))
 
 (cl-defgeneric clutch-db-eager-schema-refresh-p (conn)
-  "Return non-nil when CONN should refresh schema synchronously on connect.")
-
-(cl-defmethod clutch-db-eager-schema-refresh-p ((_conn t))
-  "Most backends refresh schema immediately after connect."
-  t)
+  "Return non-nil when CONN should refresh schema synchronously on connect."
+  (:method ((_conn t)) t))
 
 (cl-defgeneric clutch-db-object-name-search-p (conn)
   "Return non-nil when CONN matches an object name by prefix search.
 Only a backend whose `clutch-db-search-table-entries' returns the same
 entries for a name as `clutch-db-browseable-object-entries' would, and whose
-full listing is too slow for a per-command lookup, should say so.")
-
-(cl-defmethod clutch-db-object-name-search-p ((_conn t))
-  "Most backends match an object name against their full listing."
-  nil)
+full listing is too slow for a per-command lookup, should say so."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-completion-sync-columns-p (conn)
-  "Return non-nil when completion may load a table's full column list on CONN.")
-
-(cl-defmethod clutch-db-completion-sync-columns-p ((_conn t))
-  "Allow full column lists by default."
-  t)
+  "Return non-nil when completion may load a table's full column list on CONN."
+  (:method ((_conn t)) t))
 
 (cl-defgeneric clutch-db-completion-deferred-columns-p (conn)
-  "Return non-nil when CONN defers uncached completion column metadata.")
-
-(cl-defmethod clutch-db-completion-deferred-columns-p ((_conn t))
-  "Allow interactive completion to wait for column names by default."
-  nil)
+  "Return non-nil when CONN defers uncached completion column metadata."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-refresh-schema-async (conn callback &optional errback
                                                    idle-delay)
@@ -1790,24 +1751,17 @@ CALLBACK receives the table name list on success.  ERRBACK receives
 an error message string on failure.  Return non-nil when async refresh
 was started, nil when unsupported.
 IDLE-DELAY, when non-nil, delays low-priority idle refresh work by at least
-that many seconds before it may run.")
-
-(cl-defmethod clutch-db-refresh-schema-async ((_conn t) _callback
-                                              &optional _errback _idle-delay)
-  "Backends without asynchronous schema refresh support return nil."
-  nil)
+that many seconds before it may run."
+  (:method ((_conn t) _callback
+                                              &optional _errback _idle-delay) nil))
 
 (cl-defgeneric clutch-db-referencing-keys-async
     (conn table callback &optional errback schema catalog continue)
   "Read TABLE's incoming keys on CONN without blocking, observing CONTINUE.
 CALLBACK receives the keys; ERRBACK receives an error message on failure.
 SCHEMA and CATALOG qualify TABLE.  Return nil without calling CALLBACK when
-unsupported; otherwise return non-nil.")
-
-(cl-defmethod clutch-db-referencing-keys-async
-  ((_conn t) _table _callback &optional _errback _schema _catalog _continue)
-  "Decline asynchronous incoming keys on this backend."
-  nil)
+unsupported; otherwise return non-nil."
+  (:method ((_conn t) _table _callback &optional _errback _schema _catalog _continue) nil))
 
 (cl-defgeneric clutch-db-table-relations-async
     (conn table callback &optional errback schema catalog continue)
@@ -1815,12 +1769,8 @@ unsupported; otherwise return non-nil.")
 CALLBACK receives a plist with :columns, :foreign-keys and :referencing-keys.
 ERRBACK receives an error message on failure.  SCHEMA and CATALOG qualify TABLE.
 CONTINUE, when non-nil, is called before each request; nil stops the load.
-Return non-nil when started, nil without calling CALLBACK when unsupported.")
-
-(cl-defmethod clutch-db-table-relations-async
-  ((_conn t) _table _callback &optional _errback _schema _catalog _continue)
-  "Decline asynchronous relation metadata on this backend."
-  nil)
+Return non-nil when started, nil without calling CALLBACK when unsupported."
+  (:method ((_conn t) _table _callback &optional _errback _schema _catalog _continue) nil))
 
 (defun clutch-db--metadata-outcome (callback errback)
   "Return an outcome handler using metadata CALLBACK and ERRBACK contracts."
@@ -1874,12 +1824,9 @@ CONTINUE, when supplied, decides whether another request may be sent."
 CALLBACK receives the column detail plist list on success.  ERRBACK
 receives an error message string on failure.  SCHEMA and CATALOG qualify
 TABLE as in `clutch-db-column-details'.  Return non-nil when async fetch
-was started, nil when unsupported.")
-
-(cl-defmethod clutch-db-column-details-async ((_conn t) _table _callback
-                                              &optional _errback _schema _catalog)
-  "Backends without asynchronous column detail support return nil."
-  nil)
+was started, nil when unsupported."
+  (:method ((_conn t) _table _callback
+                                              &optional _errback _schema _catalog) nil))
 
 (cl-defgeneric clutch-db-list-columns-async
     (conn table callback &optional errback schema catalog)
@@ -1887,12 +1834,9 @@ was started, nil when unsupported.")
 CALLBACK receives the column name list on success.  ERRBACK receives an
 error message string on failure.  SCHEMA and CATALOG qualify TABLE as in
 `clutch-db-column-details'.  Return non-nil when async fetch was started,
-nil when unsupported.")
-
-(cl-defmethod clutch-db-list-columns-async ((_conn t) _table _callback
-                                            &optional _errback _schema _catalog)
-  "Backends without asynchronous column-name support return nil."
-  nil)
+nil when unsupported."
+  (:method ((_conn t) _table _callback
+                                            &optional _errback _schema _catalog) nil))
 
 (cl-defgeneric clutch-db-foreign-keys-async
     (conn table callback &optional errback schema catalog)
@@ -1901,12 +1845,9 @@ CALLBACK receives the foreign-key alist on success.  ERRBACK receives an
 error message string on failure.  SCHEMA and CATALOG qualify TABLE as in
 `clutch-db-column-details'.  Return nil when unsupported.  An idle fetch
 returns a function that cancels it before dispatch and returns non-nil
-on success.  Other backends return non-nil when started.")
-
-(cl-defmethod clutch-db-foreign-keys-async ((_conn t) _table _callback
-                                             &optional _errback _schema _catalog)
-  "Backends without asynchronous foreign-key metadata support return nil."
-  nil)
+on success.  Other backends return non-nil when started."
+  (:method ((_conn t) _table _callback
+                                             &optional _errback _schema _catalog) nil))
 
 (defun clutch-db--schedule-idle-metadata-call (conn callback errback fn
                                                     &optional initial-delay
@@ -1952,11 +1893,8 @@ Return a function that cancels the call if it is still queued."
 CALLBACK is later called once with RESULT and ERROR: a
 `clutch-db-result' and nil, or nil and a `clutch-db-error' condition.
 Return nil, without calling CALLBACK, when CONN cannot run SQL without
-blocking.")
-
-(cl-defmethod clutch-db-query-async ((_conn t) _sql _callback)
-  "Return nil because this backend cannot run SQL without blocking."
-  nil)
+blocking."
+  (:method ((_conn t) _sql _callback) nil))
 
 (cl-defgeneric clutch-db--stream-export-rows (conn sql emit callback)
   "Stream SQL on CONN, calling EMIT with rows and column names, then CALLBACK.
@@ -1976,70 +1914,53 @@ to format.  It may wait, as writing a remote file does, and is not called
 again until it returns.  A row consumer returning \='stop needs no more
 cursor batches.  CALLBACK is later called once, as for
 `clutch-db-query-async', after FUNCTION's last call has returned.
-Return nil, calling neither, when CONN cannot stream SQL.")
-
-(cl-defmethod clutch-db-delimited-export-async
-    (conn sql _delimiter _header _null-text function callback)
-  "Stream SQL on CONN for the file writer, passing its rows to FUNCTION.
-Deliver completion to CALLBACK."
-  (clutch-db--stream-export-rows
-   conn sql (lambda (rows names) (funcall function rows nil names)) callback))
+Return nil, calling neither, when CONN cannot stream SQL."
+  (:method (conn sql _delimiter _header _null-text function callback)
+    (clutch-db--stream-export-rows
+     conn sql (lambda (rows names) (funcall function rows nil names)) callback)))
 
 (cl-defgeneric clutch-db-stream-rows-async (conn sql function callback)
   "Stream SQL on CONN, calling FUNCTION with each batch of decoded rows.
 CALLBACK receives the final result without accumulated rows, or an error,
-as in `clutch-db-query-async'.  Return nil to decline before starting.")
-
-(cl-defmethod clutch-db-stream-rows-async (conn sql function callback)
-  "Stream SQL on CONN, delivering rows to FUNCTION and completion to CALLBACK."
-  (clutch-db--stream-export-rows
-   conn sql (lambda (rows _names) (funcall function rows)) callback))
+as in `clutch-db-query-async'.  Return nil to decline before starting."
+  (:method (conn sql function callback)
+    (clutch-db--stream-export-rows
+     conn sql (lambda (rows _names) (funcall function rows)) callback)))
 
 (cl-defgeneric clutch-db-result-query-p (conn sql)
-  "Return non-nil when SQL should render as a tabular result for CONN.")
-
-(cl-defmethod clutch-db-result-query-p ((conn t) sql)
-  "Return non-nil when SQL is a normal SQL result-set query for CONN."
-  (let ((trimmed (clutch-db-sql-strip-leading-comments sql)))
-    (when (or (string-prefix-p "#" trimmed)
-              (string-prefix-p "//" trimmed)
-              (string-match-p
-               "\\`\\(?:SELECT\\|WITH\\|DESCRIBE\\|DESC\\|SHOW\\|EXPLAIN\\)\\b"
-               (upcase trimmed)))
-      (clutch-db-sql-select-query-p
-       sql (clutch-db-connection-sql-dialect conn)))))
+  "Return non-nil when SQL should render as a tabular result for CONN."
+  (:method ((conn t) sql)
+    (let ((trimmed (clutch-db-sql-strip-leading-comments sql)))
+      (when (or (string-prefix-p "#" trimmed)
+                (string-prefix-p "//" trimmed)
+                (string-match-p
+                 "\\`\\(?:SELECT\\|WITH\\|DESCRIBE\\|DESC\\|SHOW\\|EXPLAIN\\)\\b"
+                 (upcase trimmed)))
+        (clutch-db-sql-select-query-p
+         sql (clutch-db-connection-sql-dialect conn))))))
 
 (cl-defgeneric clutch-db-query-result-context (conn sql)
-  "Return result-buffer context plist for SQL on CONN.")
-
-(cl-defmethod clutch-db-query-result-context ((_conn t) _sql)
-  "Default: return no additional result-buffer context."
-  nil)
+  "Return result-buffer context plist for SQL on CONN."
+  (:method ((_conn t) _sql) nil))
 
 (cl-defgeneric clutch-db-execute-params (conn sql params)
   "Execute SQL on CONN with positional PARAMS.
 SQL uses `?' placeholders.  PARAMS is a list of Elisp values.
-Return the same shape as `clutch-db-query'.")
-
-(cl-defmethod clutch-db-execute-params ((conn t) sql params)
-  "Fallback parameter execution for CONN by literal substitution.
-Substitute PARAMS into SQL before calling `clutch-db-query'."
-  (clutch-db-query
-   conn
-   (clutch-db-substitute-params sql params
-                                (lambda (param)
-                                  (clutch-db-value-to-literal
-                                   conn param))
-                                (clutch-db-connection-sql-dialect conn))))
+Return the same shape as `clutch-db-query'."
+  (:method ((conn t) sql params)
+    (clutch-db-query
+     conn
+     (clutch-db-substitute-params sql params
+                                  (lambda (param)
+                                    (clutch-db-value-to-literal
+                                     conn param))
+                                  (clutch-db-connection-sql-dialect conn)))))
 
 (cl-defgeneric clutch-db-interrupt-query (conn)
   "Interrupt the current query on CONN.
 Return non-nil when the query was handed off to a backend-specific
-interrupt path and the connection should remain usable.")
-
-(cl-defmethod clutch-db-interrupt-query ((_conn t))
-  "Backends without query interrupt support return nil."
-  nil)
+interrupt path and the connection should remain usable."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-interrupt-metadata (conn)
   "Interrupt the current metadata request on CONN when supported.
@@ -2051,48 +1972,37 @@ Return non-nil if cancellation was requested, nil to wait for its reply."
   "Build a paginated SQL query for CONN's dialect.
 BASE-SQL is the original query.  PAGE-NUM is 0-based, PAGE-SIZE is
 the row limit.  ORDER-BY is (COL-NAME . DIRECTION) or nil.  PAGE-OFFSET,
-when non-nil, overrides PAGE-NUM for last-window pagination.")
-
-(cl-defmethod clutch-db-build-paged-sql ((conn t) base-sql page-num page-size
+when non-nil, overrides PAGE-NUM for last-window pagination."
+  (:method ((conn t) base-sql page-num page-size
                                          &optional order-by page-offset)
-  "Build a LIMIT/OFFSET paginated SQL query for CONN from BASE-SQL.
-PAGE-NUM is zero-based, PAGE-SIZE limits each page, and ORDER-BY
-controls the optional sort clause.  PAGE-OFFSET overrides PAGE-NUM
-when non-nil."
-  (let ((dialect (clutch-db-connection-sql-dialect conn)))
-    (if (clutch-db-sql-has-top-level-row-limit-p base-sql dialect)
-        base-sql
-      (let* ((trimmed (clutch-db-sql-trim-end base-sql))
-             (sortable-sql (if order-by
-                               (clutch-db-sql-strip-top-level-order-by
-                                trimmed dialect)
-                             trimmed))
-             (offset (or page-offset (* page-num page-size)))
-             (order-clause (when order-by
-                             (format " ORDER BY %s %s"
-                                     (clutch-db-escape-identifier
-                                      conn (car order-by))
-                                     (cdr order-by)))))
-        (format "%s%s LIMIT %d OFFSET %d"
-                sortable-sql (or order-clause "") page-size offset)))))
+    (let ((dialect (clutch-db-connection-sql-dialect conn)))
+      (if (clutch-db-sql-has-top-level-row-limit-p base-sql dialect)
+          base-sql
+        (let* ((trimmed (clutch-db-sql-trim-end base-sql))
+               (sortable-sql (if order-by
+                                 (clutch-db-sql-strip-top-level-order-by
+                                  trimmed dialect)
+                               trimmed))
+               (offset (or page-offset (* page-num page-size)))
+               (order-clause (when order-by
+                               (format " ORDER BY %s %s"
+                                       (clutch-db-escape-identifier
+                                        conn (car order-by))
+                                       (cdr order-by)))))
+          (format "%s%s LIMIT %d OFFSET %d"
+                  sortable-sql (or order-clause "") page-size offset))))))
 
 (cl-defgeneric clutch-db-paged-sql-requires-unique-labels-p (conn)
   "Return non-nil when paged SQL for CONN wraps the query in a view.
 A view wrapper, such as Oracle's ROWNUM pagination at non-zero offsets,
-rejects duplicate column names.")
-
-(cl-defmethod clutch-db-paged-sql-requires-unique-labels-p ((_conn t))
-  "Return nil because LIMIT/OFFSET and OFFSET/FETCH do not wrap in a view."
-  nil)
+rejects duplicate column names."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-paged-sql-ambiguous-column-error-p (conn error)
   "Return non-nil when ERROR on CONN is a view-wrapper duplicate-column error.
 For example, Oracle's ROWNUM pagination fails with ORA-00918 on a valid
-top-level JOIN whose projected columns share a name.")
-
-(cl-defmethod clutch-db-paged-sql-ambiguous-column-error-p ((_conn t) _error)
-  "Return nil when CONN's paged SQL does not wrap projections in a view."
-  nil)
+top-level JOIN whose projected columns share a name."
+  (:method ((_conn t) _error) nil))
 
 ;; SQL dialect
 
@@ -2104,11 +2014,8 @@ top-level JOIN whose projected columns share a name.")
 `upper' and `lower' fold bare identifiers only.  `ascii-insensitive'
 compares even quoted identifiers ignoring ASCII case.  The lower fold
 only changes ASCII letters.  Return nil when
-the backend has no fixed rule.")
-
-(cl-defmethod clutch-db-identifier-case ((_conn t))
-  "Return nil for an unspecified identifier case rule."
-  nil)
+the backend has no fixed rule."
+  (:method ((_conn t)) nil))
 
 (defun clutch-db-assoc-column (conn name alist)
   "Find resolved column NAME in ALIST using CONN's identifier case rule."
@@ -2130,39 +2037,29 @@ A quoted TOKEN keeps its case, and an unquoted one folds as
         (_ name)))))
 
 (cl-defgeneric clutch-db--source-table-name (conn token)
-  "Return source table name for CONN and SQL table TOKEN.")
-
-(cl-defmethod clutch-db--source-table-name ((conn t) token)
-  "Return the name of the table that SQL table TOKEN names on CONN.
-It is folded as `clutch-db-sql-fold-identifier' folds it."
-  (when-let* ((name (clutch-db-sql-table-qualifier token)))
-    (clutch-db-sql-fold-identifier conn name)))
+  "Return source table name for CONN and SQL table TOKEN."
+  (:method ((conn t) token)
+    (when-let* ((name (clutch-db-sql-table-qualifier token)))
+      (clutch-db-sql-fold-identifier conn name))))
 
 (cl-defgeneric clutch-db--source-table-schema (conn token)
-  "Return source schema for CONN and SQL table TOKEN, or nil.")
-
-(cl-defmethod clutch-db--source-table-schema ((_conn t) token)
-  "Return nil because TOKEN has no default schema-aware metadata scope."
-  (ignore token)
-  nil)
+  "Return source schema for CONN and SQL table TOKEN, or nil."
+  (:method ((_conn t) token)
+    (ignore token)
+    nil))
 
 (cl-defgeneric clutch-db--source-table-catalog (conn token)
-  "Return source catalog for CONN and SQL table TOKEN, or nil.")
-
-(cl-defmethod clutch-db--source-table-catalog ((_conn t) token)
-  "Return nil because TOKEN has no default catalog-aware metadata scope."
-  (ignore token)
-  nil)
+  "Return source catalog for CONN and SQL table TOKEN, or nil."
+  (:method ((_conn t) token)
+    (ignore token)
+    nil))
 
 (cl-defgeneric clutch-db-escape-literal (conn value)
   "Escape VALUE as a SQL string literal for CONN's dialect.")
 
 (cl-defgeneric clutch-db-derived-table-alias (conn alias)
-  "Return CONN's derived-table alias clause for ALIAS.")
-
-(cl-defmethod clutch-db-derived-table-alias ((_conn t) alias)
-  "Return the default SQL derived-table alias clause for ALIAS."
-  (format "AS %s" alias))
+  "Return CONN's derived-table alias clause for ALIAS."
+  (:method ((_conn t) alias) (format "AS %s" alias)))
 
 (defconst clutch-db-number-regexp
   "\\`[+-]?\\(?:[0-9]+\\(?:\\.[0-9]*\\)?\\|\\.[0-9]+\\)\\(?:[eE][+-]?[0-9]+\\)?\\'"
@@ -2217,12 +2114,8 @@ When absent, non-scalar values fall back to `format' with `%S'."
 
 (cl-defgeneric clutch-db-value-to-typed-literal
     (conn value type fallback-format-fn)
-  "Render VALUE as a SQL literal for CONN using backend TYPE metadata.")
-
-(cl-defmethod clutch-db-value-to-typed-literal
-    ((conn t) value _type fallback-format-fn)
-  "Render VALUE for CONN, ignoring backend TYPE metadata by default."
-  (clutch-db--basic-value-to-literal conn value fallback-format-fn))
+  "Render VALUE as a SQL literal for CONN using backend TYPE metadata."
+  (:method ((conn t) value _type fallback-format-fn) (clutch-db--basic-value-to-literal conn value fallback-format-fn)))
 
 (defun clutch-db-value-to-literal (conn param &optional fallback-format-fn)
   "Render PARAM as a SQL literal for CONN.
@@ -2265,101 +2158,69 @@ deciding where literals end."
 (cl-defgeneric clutch-db-schema-tables-async (conn schema callback &optional errback)
   "Fetch table names in SCHEMA on CONN without changing the session's schema.
 Call CALLBACK with the names, or ERRBACK with an error message.  Return
-non-nil when started, nil when unsupported.")
-
-(cl-defmethod clutch-db-schema-tables-async ((_conn t) _schema _callback
-                                             &optional _errback)
-  "Return nil for backends without scoped table completion."
-  nil)
+non-nil when started, nil when unsupported."
+  (:method ((_conn t) _schema _callback
+                                             &optional _errback) nil))
 
 (cl-defgeneric clutch-db-list-schemas (conn)
-  "Return switchable schema/database names for CONN, or nil when unsupported.")
-
-(cl-defmethod clutch-db-list-schemas ((_conn t))
-  "Backends without schema enumeration support return nil."
-  nil)
+  "Return switchable schema/database names for CONN, or nil when unsupported."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-current-schema (conn)
-  "Return CONN's effective current schema/database, or nil when not applicable.")
-
-(cl-defmethod clutch-db-current-schema ((_conn t))
-  "Default: no current schema abstraction."
-  nil)
+  "Return CONN's effective current schema/database, or nil when not applicable."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-resolution-context (conn)
   "Return what an unqualified table name on CONN resolves in.
 The value comes from the server where it can, and is only compared with
 `equal', to tell whether a name resolves as it did when a result was
-produced.")
-
-(cl-defmethod clutch-db-resolution-context ((conn t))
-  "Return CONN's database and current schema."
-  (list (clutch-db-database conn) (clutch-db-current-schema conn)))
+produced."
+  (:method ((conn t)) (list (clutch-db-database conn) (clutch-db-current-schema conn))))
 
 (cl-defgeneric clutch-db-set-current-schema (conn schema)
-  "Switch CONN to SCHEMA for subsequent metadata and query context.")
-
-(cl-defmethod clutch-db-set-current-schema ((_conn t) _schema)
-  "Default: runtime schema switching is unsupported."
-  (user-error "This backend does not support switching schemas"))
+  "Switch CONN to SCHEMA for subsequent metadata and query context."
+  (:method ((_conn t) _schema) (user-error "This backend does not support switching schemas")))
 
 (cl-defgeneric clutch-db-namespace-switch-p (conn sql)
   "Return non-nil when SQL, having succeeded on CONN, may have moved it.
 CONN's current schema then names the namespace that CONN is in, and
-`clutch-db-update-namespace-params' gives it.")
-
-(cl-defmethod clutch-db-namespace-switch-p ((_conn t) _sql)
-  "Backends whose statements never switch the namespace return nil."
-  nil)
+`clutch-db-update-namespace-params' gives it."
+  (:method ((_conn t) _sql) nil))
 
 (cl-defgeneric clutch-db-update-namespace-params (conn params)
-  "Return connection PARAMS updated with CONN's current namespace.")
-
-(cl-defmethod clutch-db-update-namespace-params ((conn t) params)
-  "Store CONN's current schema in a copy of connection PARAMS."
-  (let ((schema (clutch-db-current-schema conn)))
-    (unless schema
-      (error "Backend switched namespace without reporting a current schema"))
-    (plist-put (copy-sequence params) :schema schema)))
+  "Return connection PARAMS updated with CONN's current namespace."
+  (:method ((conn t) params)
+    (let ((schema (clutch-db-current-schema conn)))
+      (unless schema
+        (error "Backend switched namespace without reporting a current schema"))
+      (plist-put (copy-sequence params) :schema schema))))
 
 (cl-defgeneric clutch-db-metadata-scope (conn)
   "Return the scope of CONN's metadata when its current schema is not all of it.
 Return an alist of catalog, schema or search-path entries, as applicable,
 from the last server reply without asking again.  It is read before each
-statement to tell whether the statement moved CONN.")
-
-(cl-defmethod clutch-db-metadata-scope ((_conn t))
-  "Return nil, as CONN's current schema is the scope of its metadata."
-  nil)
+statement to tell whether the statement moved CONN."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-unreachable-namespace (conn)
   "Return the namespace CONN is in when a new connection cannot return to it.
-Return nil when the parameters recorded for the session lead back there.")
-
-(cl-defmethod clutch-db-unreachable-namespace ((_conn t))
-  "Return nil, as the recorded parameters lead back to the namespace."
-  nil)
+Return nil when the parameters recorded for the session lead back there."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-namespace-reconnect-params (conn params namespace)
-  "Return replacement PARAMS when switching CONN to NAMESPACE needs reconnecting.")
-
-(cl-defmethod clutch-db-namespace-reconnect-params ((_conn t) _params _namespace)
-  "Default to switching the namespace within the existing connection."
-  nil)
+  "Return replacement PARAMS when switching CONN to NAMESPACE needs reconnecting."
+  (:method ((_conn t) _params _namespace) nil))
 
 (cl-defgeneric clutch-db-list-table-entries (conn &optional all-schemas)
   "Return browseable table-like object entries for CONN.
 With ALL-SCHEMAS, include tables in other visible schemas when supported.
 Each entry is a plist containing at least :name and :type, and may also
-include :schema, :source-schema, :target-schema, :target-name, and :comment.")
-
-(cl-defmethod clutch-db-list-table-entries ((conn t) &optional _all-schemas)
-  "Default table-entry implementation for CONN.
-Derived from `clutch-db-list-tables'."
-  (mapcar (lambda (table)
-            (list :name table
-                  :type "TABLE"))
-          (clutch-db-list-tables conn)))
+include :schema, :source-schema, :target-schema, :target-name, and :comment."
+  (:method ((conn t) &optional _all-schemas)
+    (mapcar (lambda (table)
+              (list :name table
+                    :type "TABLE"))
+            (clutch-db-list-tables conn))))
 
 (cl-defgeneric clutch-db-list-columns (conn table)
   "Return a list of column name strings for TABLE on CONN.")
@@ -2367,170 +2228,110 @@ Derived from `clutch-db-list-tables'."
 (cl-defgeneric clutch-db-completion-prefix-fetcher (conn)
   "Return a background prefix search function for CONN, or nil.
 The function takes CONN, TABLE (nil for table names), PREFIX, a callback
-receiving names, and an error callback receiving a message.")
-
-(cl-defmethod clutch-db-completion-prefix-fetcher ((_conn t))
-  "Use ordinary completion on backends without background prefix search."
-  nil)
+receiving names, and an error callback receiving a message."
+  (:method ((_conn t)) nil))
 
 (cl-defgeneric clutch-db-complete-tables (conn prefix)
-  "Return table name candidates for PREFIX on CONN, or nil when unsupported.")
-
-(cl-defmethod clutch-db-complete-tables ((_conn t) _prefix)
-  "Backends without direct completion support return nil."
-  nil)
+  "Return table name candidates for PREFIX on CONN, or nil when unsupported."
+  (:method ((_conn t) _prefix) nil))
 
 (cl-defgeneric clutch-db-search-table-entries (conn prefix)
-  "Return table entry plists matching PREFIX on CONN, or nil when unsupported.")
-
-(cl-defmethod clutch-db-search-table-entries ((conn t) prefix)
-  "Default table entry search for CONN and PREFIX.
-Derived from `clutch-db-complete-tables'."
-  (mapcar (lambda (name) (list :name name :type "TABLE"))
-          (clutch-db-complete-tables conn prefix)))
+  "Return table entry plists matching PREFIX on CONN, or nil when unsupported."
+  (:method ((conn t) prefix)
+    (mapcar (lambda (name) (list :name name :type "TABLE"))
+            (clutch-db-complete-tables conn prefix))))
 
 (cl-defgeneric clutch-db-find-table-entry (conn name)
-  "Return the exact table-like entry named NAME on CONN, or nil.")
-
-(cl-defmethod clutch-db-find-table-entry ((conn t) name)
-  "Find NAME exactly in the table-entry search results for CONN."
-  (cl-find-if
-   (lambda (entry)
-     (string= name (or (plist-get entry :name) "")))
-   (clutch-db-search-table-entries conn name)))
+  "Return the exact table-like entry named NAME on CONN, or nil."
+  (:method ((conn t) name)
+    (cl-find-if
+     (lambda (entry)
+       (string= name (or (plist-get entry :name) "")))
+     (clutch-db-search-table-entries conn name))))
 
 (cl-defgeneric clutch-db-browseable-object-entries (conn)
   "Return the base browseable object entry list for CONN.
-This is the fast object-discovery snapshot used by clutch's object picker.")
-
-(cl-defmethod clutch-db-browseable-object-entries ((conn t))
-  "Default browseable-object snapshot for CONN.
-Merges direct table-like entries with empty-prefix search-discovered entries."
-  (append (clutch-db-list-table-entries conn)
-          (clutch-db-search-table-entries conn "")))
+This is the fast object-discovery snapshot used by clutch's object picker."
+  (:method ((conn t))
+    (append (clutch-db-list-table-entries conn)
+            (clutch-db-search-table-entries conn ""))))
 
 (cl-defgeneric clutch-db-complete-columns (conn table prefix)
   "Return column candidates for TABLE and PREFIX on CONN.
-Return nil when the backend does not support direct column completion.")
-
-(cl-defmethod clutch-db-complete-columns ((_conn t) _table _prefix)
-  "Backends without direct column completion support return nil."
-  nil)
+Return nil when the backend does not support direct column completion."
+  (:method ((_conn t) _table _prefix) nil))
 
 (cl-defgeneric clutch-db-list-objects (conn category)
   "Return object entry plists for CATEGORY on CONN.
-CATEGORY is one of: indexes, sequences, procedures, functions, triggers.")
-
-(cl-defmethod clutch-db-list-objects ((_conn t) _category)
-  "Default: return nil when CATEGORY is unsupported."
-  nil)
+CATEGORY is one of: indexes, sequences, procedures, functions, triggers."
+  (:method ((_conn t) _category) nil))
 
 (cl-defgeneric clutch-db-table-objects (conn table category)
   "Return object entry plists for CATEGORY that belong to TABLE on CONN.
 CATEGORY is indexes or triggers.  A backend that can ask for one table's
 objects implements this; the default returns nil rather than list the
-whole category, which is the object warmup's job.")
-
-(cl-defmethod clutch-db-table-objects ((_conn t) _table _category)
-  "Default: return nil for TABLE's CATEGORY, as CONN has no such lookup."
-  nil)
+whole category, which is the object warmup's job."
+  (:method ((_conn t) _table _category) nil))
 
 (cl-defgeneric clutch-db-list-objects-async (conn category callback &optional errback)
   "Fetch object entry plists for CATEGORY on CONN asynchronously.
 CALLBACK receives the entry plist list on success.  ERRBACK receives an error
-message string on failure.  Return non-nil when an async fetch was started.")
-
-(cl-defmethod clutch-db-list-objects-async ((_conn t) _category _callback &optional _errback)
-  "Default: asynchronous object loading is unsupported."
-  nil)
+message string on failure.  Return non-nil when an async fetch was started."
+  (:method ((_conn t) _category _callback &optional _errback) nil))
 
 (cl-defgeneric clutch-db-object-details (conn entry)
   "Return detail data for object ENTRY on CONN.
 ENTRY is the full entry plist so the backend can use :identity or
-other backend-specific keys as needed.")
-
-(cl-defmethod clutch-db-object-details ((_conn t) _entry)
-  "Default: return nil when no detail loader is available."
-  nil)
+other backend-specific keys as needed."
+  (:method ((_conn t) _entry) nil))
 
 (cl-defgeneric clutch-db-object-entry-metadata (conn entry)
   "Return object ENTRY augmented with display metadata for CONN.
-Backends may add cheap, caller-facing metadata used by object pickers.")
-
-(cl-defmethod clutch-db-object-entry-metadata ((_conn t) entry)
-  "Default: return ENTRY unchanged."
-  entry)
+Backends may add cheap, caller-facing metadata used by object pickers."
+  (:method ((_conn t) entry) entry))
 
 (cl-defgeneric clutch-db-object-definition (conn entry)
-  "Return definition or source text for object ENTRY on CONN.")
-
-(cl-defmethod clutch-db-object-definition ((_conn t) _entry)
-  "Default: return nil when object definition is unavailable."
-  nil)
+  "Return definition or source text for object ENTRY on CONN."
+  (:method ((_conn t) _entry) nil))
 
 (cl-defgeneric clutch-db-object-browse-query (conn entry)
   "Return query-console text to browse object ENTRY on CONN.
 Return nil to browse it with SQL, as `SELECT * FROM' its name; a backend
-that does not run SQL defines a method.")
-
-(cl-defmethod clutch-db-object-browse-query ((_conn t) _entry)
-  "Default: object browsing is built by the Clutch UI."
-  nil)
+that does not run SQL defines a method."
+  (:method ((_conn t) _entry) nil))
 
 (cl-defgeneric clutch-db-collection-profile (conn collection)
-  "Return schema/profile metadata text for COLLECTION on CONN.")
-
-(cl-defmethod clutch-db-collection-profile ((_conn t) _collection)
-  "Default: return nil when collection profile metadata is unavailable."
-  nil)
+  "Return schema/profile metadata text for COLLECTION on CONN."
+  (:method ((_conn t) _collection) nil))
 
 (cl-defgeneric clutch-db-object-action-supported-p (conn entry action-id)
-  "Return non-nil when ACTION-ID is supported for object ENTRY on CONN.")
-
-(cl-defmethod clutch-db-object-action-supported-p ((_conn t) _entry _action-id)
-  "Default: backend-specific object actions are unsupported."
-  nil)
+  "Return non-nil when ACTION-ID is supported for object ENTRY on CONN."
+  (:method ((_conn t) _entry _action-id) nil))
 
 (cl-defgeneric clutch-db-object-action-metadata (conn entry action-id)
-  "Return metadata text for backend ACTION-ID on object ENTRY using CONN.")
-
-(cl-defmethod clutch-db-object-action-metadata ((_conn t) _entry _action-id)
-  "Default: return nil when backend-specific action metadata is unavailable."
-  nil)
+  "Return metadata text for backend ACTION-ID on object ENTRY using CONN."
+  (:method ((_conn t) _entry _action-id) nil))
 
 (cl-defgeneric clutch-db-document-mutation-supported-p (conn action)
-  "Return non-nil when CONN can build document mutation ACTION snippets.")
-
-(cl-defmethod clutch-db-document-mutation-supported-p ((_conn t) _action)
-  "Default: document mutation snippets are unsupported."
-  nil)
+  "Return non-nil when CONN can build document mutation ACTION snippets."
+  (:method ((_conn t) _action) nil))
 
 (cl-defgeneric clutch-db-document-mutation-snippets
     (conn action collection documents &optional fields)
   "Return document mutation snippets for ACTION on COLLECTION using CONN.
 DOCUMENTS is a list of backend-native documents.  FIELDS is an optional list of
-field names for field-scoped actions.")
-
-(cl-defmethod clutch-db-document-mutation-snippets
-  ((_conn t) action _collection _documents &optional _fields)
-  "Default: signal that ACTION is unsupported for document mutation snippets."
-  (user-error "Document mutation %s is not available for this backend" action))
+field names for field-scoped actions."
+  (:method ((_conn t) action _collection _documents &optional _fields) (user-error "Document mutation %s is not available for this backend" action)))
 
 (cl-defgeneric clutch-db-explain-query (conn query)
-  "Return explain metadata text for QUERY on CONN.")
-
-(cl-defmethod clutch-db-explain-query ((_conn t) _query)
-  "Default: return nil when query explain is unavailable."
-  nil)
+  "Return explain metadata text for QUERY on CONN."
+  (:method ((_conn t) _query) nil))
 
 (cl-defgeneric clutch-db-plan-sql (conn sql analyze)
   "Return SQL that asks CONN for the plan of SQL, or nil when it has none.
 ANALYZE non-nil asks for a plan measured by running SQL; return nil when
-CONN cannot measure one.  `clutch-db-plan' reads the result.")
-
-(cl-defmethod clutch-db-plan-sql ((_conn t) _sql _analyze)
-  "Default: CONN has no plans."
-  nil)
+CONN cannot measure one.  `clutch-db-plan' reads the result."
+  (:method ((_conn t) _sql _analyze) nil))
 
 (cl-defgeneric clutch-db-plan (conn result)
   "Return the plan in RESULT of the SQL `clutch-db-plan-sql' made for CONN.
@@ -2643,31 +2444,22 @@ SCHEMA, when non-nil, identifies TABLE's namespace.")
 (cl-defgeneric clutch-db-symbol-help (conn symbol)
   "Return backend-specific help for SYMBOL on CONN.
 The return value is a plist with :sig and :desc, or nil when unsupported or
-unknown.")
-
-(cl-defmethod clutch-db-symbol-help ((_conn t) _symbol)
-  "Fallback implementation for backends without live symbol help."
-  nil)
+unknown."
+  (:method ((_conn t) _symbol) nil))
 
 (cl-defgeneric clutch-db-symbol-help-async (conn symbol callback)
   "Start looking up SYMBOL on CONN without blocking.
 Call CALLBACK with the help plist and an error condition, either of which
-may be nil.  Return non-nil when dispatched.")
-
-(cl-defmethod clutch-db-symbol-help-async ((_conn t) _symbol _callback)
-  "Decline background help on backends without a server help facility."
-  nil)
+may be nil.  Return non-nil when dispatched."
+  (:method ((_conn t) _symbol _callback) nil))
 
 (cl-defgeneric clutch-db-table-comment-async (conn table callback &optional errback)
   "Start an asynchronous table-comment fetch for TABLE on CONN.
 CALLBACK receives the comment string or nil on success.  ERRBACK receives an
 error message string on failure.  Return non-nil when async fetch was started,
-nil when unsupported.")
-
-(cl-defmethod clutch-db-table-comment-async ((_conn t) _table _callback
-                                             &optional _errback)
-  "Backends without asynchronous table-comment support return nil."
-  nil)
+nil when unsupported."
+  (:method ((_conn t) _table _callback
+                                             &optional _errback) nil))
 
 (defmacro clutch-db--define-idle-metadata-methods (type backend-name)
   "Define idle metadata async methods for connection TYPE.
@@ -2721,12 +2513,9 @@ method as before."
 
 (cl-defgeneric clutch-db-primary-key-columns (conn table &optional schema catalog)
   "Return a list of primary key column name strings for TABLE on CONN.
-SCHEMA and CATALOG qualify TABLE as in `clutch-db-column-details'.")
-
-(cl-defmethod clutch-db-primary-key-columns ((_conn t) _table
-                                             &optional _schema _catalog)
-  "Return nil because CONN has no default primary-key metadata support."
-  nil)
+SCHEMA and CATALOG qualify TABLE as in `clutch-db-column-details'."
+  (:method ((_conn t) _table
+                                             &optional _schema _catalog) nil))
 
 (cl-defgeneric clutch-db-row-identity-candidates (conn table &optional schema catalog)
   "Return row identity candidate plists for TABLE on CONN.
@@ -2736,17 +2525,14 @@ Candidates are ordered from most stable to least stable.  A candidate with
 :kind `primary-key' or `unique-key' has :columns as source column names.  A
 candidate with :kind `row-locator' has :select-expressions as SQL expressions
 that can be hidden in SELECT results and :where-sql as the predicate used by
-UPDATE and DELETE.")
-
-(cl-defmethod clutch-db-row-identity-candidates ((conn t) table
+UPDATE and DELETE."
+  (:method ((conn t) table
                                                  &optional schema catalog)
-  "Return the primary-key row identity candidate for CONN and TABLE.
-SCHEMA and CATALOG qualify TABLE."
-  (when-let* ((pk-cols (apply #'clutch-db-primary-key-columns conn table
-                              (clutch-db--namespace-arguments schema catalog))))
-    (list (list :kind 'primary-key
-                :name "PRIMARY"
-                :columns pk-cols))))
+    (when-let* ((pk-cols (apply #'clutch-db-primary-key-columns conn table
+                                (clutch-db--namespace-arguments schema catalog))))
+      (list (list :kind 'primary-key
+                  :name "PRIMARY"
+                  :columns pk-cols)))))
 
 (cl-defgeneric clutch-db-foreign-keys (conn table &optional schema catalog)
   "Return foreign key info for TABLE on CONN.
@@ -2763,11 +2549,8 @@ SCHEMA and CATALOG qualify TABLE as in `clutch-db-column-details'.
 Returns a list of plists (:table T :schema S :column C :ref-column R
 :constraint K), one per column of a referencing key: column C of table T
 in schema S references column R of TABLE.  The columns of one key share
-K and come together in the key's order.")
-
-(cl-defmethod clutch-db-referencing-keys ((_conn t) _table &optional _schema _catalog)
-  "Refuse, as this connection cannot list the keys that reference a table."
-  (user-error "This connection does not report which tables reference a table"))
+K and come together in the key's order."
+  (:method ((_conn t) _table &optional _schema _catalog) (user-error "This connection does not report which tables reference a table")))
 
 (cl-defgeneric clutch-db-column-details (conn table &optional schema catalog)
   "Return detailed column info for TABLE on CONN.
@@ -2839,11 +2622,8 @@ such a transaction once its preceding statement has finished.")
   "Return non-nil while a request to CONN's server has not finished.
 Unlike `clutch-db-busy-p', an open transaction does not count.  A request
 still in flight makes the driver refuse another command on CONN.  Backends
-that run requests in the background provide a method.")
-
-(cl-defmethod clutch-db-request-in-flight-p ((_conn t))
-  "Return nil; backends without background requests never have one in flight."
-  nil)
+that run requests in the background provide a method."
+  (:method ((_conn t)) nil))
 
 ;; Metadata
 
@@ -2861,11 +2641,8 @@ that run requests in the background provide a method.")
 
 (cl-defgeneric clutch-db-display-name (conn)
   "Return a display name string for CONN's backend type.
-E.g., \"MySQL\" or \"PostgreSQL\".")
-
-(cl-defmethod clutch-db-display-name ((conn t))
-  "Default: return CONN's registered backend display name."
-  (clutch-backend-display-name (clutch-db-backend-key conn)))
+E.g., \"MySQL\" or \"PostgreSQL\"."
+  (:method ((conn t)) (clutch-backend-display-name (clutch-db-backend-key conn))))
 
 ;;;; Connect dispatcher
 
