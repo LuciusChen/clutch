@@ -5229,7 +5229,17 @@ retired after a quit came back in Auto mode."
     (should (= (plist-get redis-features :default-port) 6379))
     (should (eq (plist-get redis-features :support-level) 'basic))
     (should (eq (plist-get redis-features :data-model) 'key-value))
-    (should (eq (clutch-backend-query-mode 'redis) #'clutch-redis-mode))))
+    (should (eq (clutch-backend-query-mode 'redis) #'clutch-redis-mode)))
+  (let ((jdbc-loads 0)
+        (orig-require (symbol-function 'require)))
+    (cl-letf (((symbol-function 'require)
+               (lambda (feature &rest args)
+                 (when (eq feature 'clutch-db-jdbc)
+                   (cl-incf jdbc-loads))
+                 (apply orig-require feature args))))
+      (should-not (clutch-backend-normalize nil))
+      (should-not (clutch-backend-feature nil))
+      (should (= jdbc-loads 0)))))
 
 (ert-deftest clutch-db-test-sql-surface-p-follows-data-model-and-surface ()
   "SQL surface detection should not treat every non-document backend as SQL."
@@ -11411,11 +11421,6 @@ that file, or in a new, empty in-memory database, without a word."
       (should (string-match-p "CREATE OR REPLACE VIEW %I\\.%I AS" (nth 2 queries)))
       (should (string-match-p "schemaname = 'other'" (nth 2 queries)))
       (should (string-match-p "schemaname = 'other'" (nth 3 queries))))))
-
-(ert-deftest clutch-db-test-backend-feature-ignores-nil ()
-  "Nil backend must not normalize or resolve to the JDBC feature."
-  (should-not (clutch-backend-normalize nil))
-  (should-not (clutch-backend-feature nil)))
 
 (ert-deftest clutch-db-test-sqlite-composite-primary-key-order ()
   "SQLite composite primary keys must follow PRAGMA table_info pk ordinal."

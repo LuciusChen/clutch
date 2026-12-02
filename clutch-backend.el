@@ -2975,27 +2975,27 @@ Load optional backend registries such as JDBC before returning the list."
   "Return registered feature plist for BACKEND SURFACE, or nil."
   (let* ((backend (clutch-backend-normalize backend))
          (surface (clutch-db--normalize-symbol-option surface))
-         (features (and backend (clutch-backend-feature backend))))
+         (features (clutch-backend-feature backend)))
     (and surface
          (alist-get surface (plist-get features :surfaces)))))
 
 (defun clutch-backend-sql-execution-p (backend params)
   "Return non-nil if BACKEND with PARAMS is configured for SQL execution."
-  (let* ((features (clutch-backend-feature (clutch-backend-normalize backend)))
-         (surface (clutch-db--normalize-symbol-option (plist-get params :surface)))
-         (surface-features
-          (and surface (alist-get surface (plist-get features :surfaces)))))
-    (or (eq (plist-get features :data-model) 'relational)
-        (eq (plist-get surface-features :execution-model) 'sql))))
+  (let ((backend (clutch-backend-normalize backend)))
+    (or (eq (plist-get (clutch-backend-feature backend) :data-model) 'relational)
+        (eq (plist-get (clutch-backend-surface-feature
+                        backend (plist-get params :surface))
+                       :execution-model)
+            'sql))))
 
 (defun clutch-backend-jdbc-transport-p (backend params)
   "Return non-nil when BACKEND with PARAMS connects through JDBC."
-  (let* ((features (clutch-backend-feature (clutch-backend-normalize backend)))
-         (surface (clutch-db--normalize-symbol-option (plist-get params :surface)))
-         (surface-features
-          (and surface (alist-get surface (plist-get features :surfaces)))))
-    (or (eq (plist-get features :require) 'clutch-db-jdbc)
-        (eq (plist-get surface-features :transport) 'jdbc))))
+  (let ((backend (clutch-backend-normalize backend)))
+    (or (eq (plist-get (clutch-backend-feature backend) :require) 'clutch-db-jdbc)
+        (eq (plist-get (clutch-backend-surface-feature
+                        backend (plist-get params :surface))
+                       :transport)
+            'jdbc))))
 
 (defun clutch-db-native-document-surface-p (conn params)
   "Return non-nil when CONN and PARAMS describe a native document surface."
