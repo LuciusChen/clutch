@@ -1216,13 +1216,12 @@ as is, or 0, meaning none, when CONN has no positive limit."
   "Return non-nil when JDBC CONN should use LIMIT/OFFSET pagination."
   (or (memq (clutch-jdbc--conn-driver conn) '(redshift clickhouse))
       (clutch-jdbc--mongodb-conn-p conn)
-      (let ((url (plist-get (clutch-jdbc-conn-params conn) :url))
-            (case-fold-search nil))
-        (and (stringp url)
-             (string-match-p (rx string-start "jdbc:"
-                                 (or "duckdb" "mysql" "mariadb" "redshift"
-                                     "clickhouse" "sqlite" "postgresql") ":")
-                             url)))))
+      (clutch-jdbc--duckdb-conn-p conn)
+      (clutch-jdbc--mysql-family-conn-p conn)
+      (clutch-jdbc--url-prefix-p conn "jdbc:redshift:")
+      (clutch-jdbc--url-prefix-p conn "jdbc:clickhouse:")
+      (clutch-jdbc--url-prefix-p conn "jdbc:sqlite:")
+      (clutch-jdbc--url-prefix-p conn "jdbc:postgresql:")))
 
 (defun clutch-jdbc--clickhouse-conn-p (conn)
   "Return non-nil when CONN is a ClickHouse JDBC connection."
