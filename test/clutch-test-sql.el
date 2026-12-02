@@ -1988,8 +1988,11 @@ Structure is not interpreted here; callers confirm depth and literals through
                           (funcall annotation-function "u.id"))
                          "  u (users)")))))))
 
-(ert-deftest clutch-test-completion-at-point-empty-slots-follow-the-query-scope ()
-  "Empty-slot completion should offer only point's own query level, after no value."
+(ert-deftest clutch-test-completion-at-point-follows-query-scope ()
+  "Column candidates follow the query and its enclosing aliases at point."
+  (require 'pgsql)
+  (require 'clutch-db-pg)
+  (require 'clutch-db-jdbc)
   (dolist (case '(("select sum(|) from users u union all select id from orders o"
                    ("id" "name"))
                   ("select id from users u union all select id from orders o where |"
@@ -2000,63 +2003,11 @@ Structure is not interpreted here; callers confirm depth and literals through
                    ("id" "name"))
                   ("select coalesce(/* note */ |) from users u" ("id" "name"))
                   ("select coalesce('fallback' |) from users u" nil)
-                  ("select 'x' | from users u" nil)))
-    (pcase-let ((`(,sql ,expected) case))
-      (ert-info ((format "sql: %s" sql))
-        (with-temp-buffer
-          (clutch-mode)
-          (insert sql)
-          (goto-char (point-min))
-          (search-forward "|")
-          (delete-char -1)
-          (let ((schema (make-hash-table :test 'equal))
-                (clutch-connection 'fake))
-            (puthash "users" '("id" "name") schema)
-            (puthash "orders" '("id" "user_id") schema)
-            (puthash "products" '("id" "sku") schema)
-            (puthash "logs" '("id" "message") schema)
-            (cl-letf (((symbol-function 'clutch--schema-for-connection)
-                       (lambda (&optional _conn) schema))
-                      ((symbol-function 'clutch-db-busy-p)
-                       (lambda (_conn) nil))
-                      ((symbol-function 'clutch-db-completion-sync-columns-p)
-                       (lambda (_conn) t)))
-              (let ((capf (clutch-completion-at-point)))
-                (should (equal (and capf (clutch-test--completion-candidates capf))
-                               expected))))))))))
-
-(ert-deftest clutch-test-completion-at-point-resolves-aliases-inside-function-calls ()
-  "An alias qualifier inside parentheses should resolve through the outer FROM."
-  (dolist (sql '("select count(u.|) from users u join orders o on u.id = o.user_id"
-                 "select u.id from users u join orders o on u.id = o.user_id group by u.id having sum(u.|) > 0"
-                 "select u.id from users u join orders o on u.id = o.user_id order by to_char(u.|)"))
-    (ert-info ((format "sql: %s" sql))
-      (with-temp-buffer
-        (clutch-mode)
-        (insert sql)
-        (goto-char (point-min))
-        (search-forward "|")
-        (delete-char -1)
-        (let ((schema (make-hash-table :test 'equal))
-              (clutch-connection 'fake))
-          (puthash "users" '("id" "name") schema)
-          (puthash "orders" '("id" "user_id") schema)
-          (cl-letf (((symbol-function 'clutch--schema-for-connection)
-                     (lambda (&optional _conn) schema))
-                    ((symbol-function 'clutch-db-busy-p)
-                     (lambda (_conn) nil))
-                    ((symbol-function 'clutch-db-completion-sync-columns-p)
-                     (lambda (_conn) t)))
-            (should (equal (clutch-test--completion-candidates
-                            (clutch-completion-at-point))
-                           '("id" "name")))))))))
-
-(ert-deftest clutch-test-completion-at-point-resolves-outer-aliases-in-subqueries ()
-  "A correlated subquery should resolve an enclosing alias, nearest first, not a sibling's."
-  (require 'pgsql)
-  (require 'clutch-db-pg)
-  (require 'clutch-db-jdbc)
-  (dolist (case '(("select u.id from users u where exists (select 1 from orders o where o.user_id = u.|)"
+                  ("select 'x' | from users u" nil)
+                  ("select count(u.|) from users u join orders o on u.id = o.user_id" ("id" "name"))
+                  ("select u.id from users u join orders o on u.id = o.user_id group by u.id having sum(u.|) > 0" ("id" "name"))
+                  ("select u.id from users u join orders o on u.id = o.user_id order by to_char(u.|)" ("id" "name"))
+                  ("select u.id from users u where exists (select 1 from orders o where o.user_id = u.|)"
                    ("id" "name"))
                   ("select u.id from users u where exists (select 1 from orders u where u.|)"
                    ("id" "user_id"))
@@ -2105,6 +2056,8 @@ Structure is not interpreted here; callers confirm depth and literals through
                    (_ 'fake))))
             (puthash "users" '("id" "name") schema)
             (puthash "orders" '("id" "user_id") schema)
+            (puthash "products" '("id" "sku") schema)
+            (puthash "logs" '("id" "message") schema)
             (cl-letf (((symbol-function 'clutch--schema-for-connection)
                        (lambda (&optional _conn) schema))
                       ((symbol-function 'clutch-db-busy-p)

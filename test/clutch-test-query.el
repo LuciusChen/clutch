@@ -3545,49 +3545,27 @@ there, and the result keeps its rows and its unknown total."
          (clutch--running-queries (make-hash-table :test 'eq))
          (clutch-db--foreground-connections (make-hash-table :test 'eq))
          (sql "SELECT id FROM page_probe # LIMIT is intentionally absent\nORDER BY id")
-         (all-rows '((1) (2) (3) (4) (5) (6) (7)))
          (clutch-result-max-rows 2)
          (console (generate-new-buffer " *clutch-mysql-hash-console*"))
-         (result-buf nil)
-         sent-sqls)
+         (result-buf nil))
+    (setf (clutch-test-conn-queries mysql-conn)
+          (cl-loop for (query column rows) in
+                   `((,(concat sql " LIMIT 3 OFFSET 0") "id" ((1) (2) (3)))
+                     (,(concat sql " LIMIT 3 OFFSET 2") "id" ((3) (4) (5)))
+                     ("SELECT COUNT(*) FROM (SELECT id FROM page_probe # LIMIT is intentionally absent\n) AS _clutch_count"
+                      "COUNT(*)" ((7)))
+                     (,(concat sql " LIMIT 3 OFFSET 5") "id" ((6) (7))))
+                   collect (cons query (make-clutch-db-result
+                                        :connection mysql-conn
+                                        :columns (list (list :name column :type-category 'numeric))
+                                        :rows rows))))
     (unwind-protect
-        (cl-letf (((symbol-function 'clutch--connection-alive-p) (lambda (_) t))
-                  ((symbol-function 'clutch--ensure-connection) #'ignore)
-                  ((symbol-function 'clutch-db-live-p) (lambda (_) t))
-                  ((symbol-function 'clutch-db-row-identity-candidates) (lambda (&rest _) nil))
+        (cl-letf (((symbol-function 'clutch-db-row-identity-candidates) (lambda (&rest _) nil))
                   ((symbol-function 'clutch--load-fk-info) #'ignore)
                   ((symbol-function 'clutch-result--show-buffer) #'ignore)
-                  ((symbol-function 'clutch--refresh-display) #'ignore)
-                  ((symbol-function 'clutch--refresh-footer-line) #'ignore)
-                  ((symbol-function 'message) #'ignore)
                   ((symbol-function 'clutch-db-query-async)
-                   (lambda (conn sent callback)
-                     (push sent sent-sqls)
-                     (let ((result
-                            (cond
-                             ((string-prefix-p "SELECT COUNT(*) FROM (" sent)
-                              (should (string-match-p
-                                       "# LIMIT is intentionally absent\n) AS _clutch_count\\'"
-                                       sent))
-                              (make-clutch-db-result
-                               :connection conn
-                               :columns '((:name "COUNT(*)" :type-category numeric))
-                               :rows (list (list (length all-rows)))))
-                             ((string-match "LIMIT \\([0-9]+\\) OFFSET \\([0-9]+\\)\\'" sent)
-                              (let* ((limit (string-to-number (match-string 1 sent)))
-                                     (offset (string-to-number (match-string 2 sent)))
-                                     (slice (seq-take (nthcdr offset all-rows) limit)))
-                                (make-clutch-db-result
-                                 :connection conn
-                                 :columns '((:name "id" :type-category numeric))
-                                 :rows slice)))
-                             (t
-                              ;; Unpaged execution returns every row, reproducing the bug.
-                              (make-clutch-db-result
-                               :connection conn
-                               :columns '((:name "id" :type-category numeric))
-                               :rows all-rows)))))
-                       (funcall callback result nil))
+                   (lambda (conn query callback)
+                     (funcall callback (clutch-db-query conn query) nil)
                      t)))
           (with-current-buffer console
             (setq-local clutch-connection mysql-conn
@@ -3622,11 +3600,7 @@ there, and the result keeps its rows and its unknown total."
                            (funcall done nil))))
                 (clutch-result--map-export-batches #'ignore #'ignore))
               (should (integerp export-page-size))))
-          (setq sent-sqls (nreverse sent-sqls))
-          (should (string-suffix-p "LIMIT 3 OFFSET 0" (nth 0 sent-sqls)))
-          (should (string-suffix-p "LIMIT 3 OFFSET 2" (nth 1 sent-sqls)))
-          (should (string-prefix-p "SELECT COUNT(*) FROM (" (nth 2 sent-sqls)))
-          (should (string-suffix-p "LIMIT 3 OFFSET 5" (nth 3 sent-sqls)))
+          (should-not (clutch-test-conn-queries mysql-conn))
           ;; Pair real MySQL # comments before FROM (must skip hidden keys so
           ;; FROM stays intact) with a '#' string literal (must keep hidden keys
           ;; so non-PK columns remain editable).
