@@ -7218,49 +7218,31 @@ Skips unless `clutch-db-test-mongodb-live-enabled' is non-nil."
         (clutch-db-test--assert-live-basic-query conn)))))
 
 (ert-deftest clutch-db-test-mysql-live-interrupt-keeps-connection-usable ()
-  "MySQL query interruption should keep the original session usable."
+  "Interrupt a synchronous read, stop its SQL, and reuse the same session."
   :tags '(:db-live :mysql-live)
   (clutch-db-test--with-mysql conn
     (clutch-db-test--with-mysql watcher
-      (let (worker)
-        (unwind-protect
-            (progn
-              (setq worker
-                    (make-thread
+      (let* ((id (mysql-connection-id conn))
+             (sql "SELECT SLEEP(10) INTO @sleep_result")
+             (lookup (format "SELECT INFO FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = %d" id))
+             ;; Deliver quit to the synchronous read only once MySQL is running SQL.
+             (timer (run-at-time
+                     0 0.1
                      (lambda ()
-                       (clutch-db-query conn "SELECT SLEEP(10)")
-                       :completed)
-                     "clutch-mysql-interrupt-test"))
-              (let ((seen nil))
-                (dotimes (_ 50)
-                  (unless seen
-                    (sleep-for 0.1)
-                    (let* ((result
-                            (clutch-db-query
-                             watcher
-                             (format
-                              "SELECT INFO FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = %d"
-                              (mysql-connection-id conn))))
-                           (info (caar (clutch-db-result-rows result))))
-                      (setq seen
-                            (and (stringp info)
-                                 (string-match-p "SELECT SLEEP" info))))))
-                (should seen))
-              (thread-signal worker 'quit nil)
-              (let ((joined (condition-case nil
-                                (thread-join worker)
-                              (quit :quit))))
-                (should (eq joined :quit)))
-              (should (clutch-db-interrupt-query conn))
-              (let ((result (clutch-db-query conn "SELECT 1 AS n")))
-                (should (= (caar (clutch-db-result-rows result)) 1))))
-          (when (and worker (thread-live-p worker))
-            (ignore-errors (thread-signal worker 'quit nil))
+                       (when (equal sql (caar (clutch-db-result-rows
+                                               (clutch-db-query watcher lookup))))
+                         (signal 'quit nil))))))
+        (unwind-protect
             (condition-case nil
-                (thread-join worker)
-              (quit nil)
-              (error nil)))
-          (ignore-errors (clutch-db-interrupt-query conn)))))))
+                (progn (clutch-db-query conn sql)
+                       (ert-fail "Query returned before interruption"))
+              (quit nil))
+          (cancel-timer timer))
+        (should (clutch-db-interrupt-query conn))
+        ;; A naturally completed SLEEP would have stored zero.
+        (should (equal (clutch-db-result-rows
+                        (clutch-db-query conn "SELECT CONNECTION_ID(), @sleep_result <=> 0"))
+                       (list (list id 0))))))))
 
 (ert-deftest clutch-db-test-mysql-live-manual-batch-preserves-select-lock ()
   "An empty Manual batch preserves locks acquired by a result-set query."
