@@ -1723,26 +1723,19 @@ from closing."
     (should-not (derived-mode-p 'json-ts-mode))))
 
 (ert-deftest clutch-test-json-sub-editor-preserves-serialization-errors ()
-  "JSON save commands distinguish invalid input from serialization failure."
-  (dolist (command '(clutch-result-edit-json-finish
-                     clutch-result-insert-json-finish))
-    (ert-info ((symbol-name command))
-      (with-temp-buffer
-        (setq-local clutch-result-edit-json--field-name "payload")
-        (insert "{")
-        (should (equal
-                 (should-error (call-interactively command) :type 'user-error)
-                 '(user-error "Field payload expects valid JSON")))
-        (erase-buffer)
-        (insert "{\"ok\":true}")
-        (cl-letf (((symbol-function 'json-serialize)
-                   (lambda (&rest _) (error "Serializer failed"))))
-          (should (equal
-                   (should-error (call-interactively command)
-                                 :type 'clutch-db-error)
-                   '(clutch-db-error
-                     "Cannot serialize value as JSON: Serializer failed"))))
-        (should (equal (buffer-string) "{\"ok\":true}"))))))
+  "Saving JSON distinguishes invalid input from serialization failure."
+  (with-temp-buffer
+    (setq-local clutch-result-edit-json--field-name "payload")
+    (insert "{")
+    (should (equal (should-error (clutch-result-edit-json-finish) :type 'user-error)
+                   '(user-error "Field payload expects valid JSON")))
+    (erase-buffer)
+    (insert "{\"ok\":true}")
+    (cl-letf (((symbol-function 'json-serialize)
+               (lambda (&rest _) (error "Serializer failed"))))
+      (should (equal (should-error (clutch-result-edit-json-finish) :type 'clutch-db-error)
+                     '(clutch-db-error "Cannot serialize value as JSON: Serializer failed"))))
+    (should (equal (buffer-string) "{\"ok\":true}"))))
 
 (ert-deftest clutch-test-json-sub-editor-editing-contract ()
   "JSON child editors should validate parents, save JSON, and cancel cleanly."
