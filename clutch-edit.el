@@ -91,7 +91,7 @@ where the result's query ran."
   "The result buffer to stage edits in after `clutch-result-edit-finish'.")
 
 (defvar-local clutch-result-edit--return-buffer nil
-  "Buffer that opened the current single-cell edit buffer.")
+  "Buffer that opened the current field editor.")
 
 (defvar-local clutch-result-edit--result-viewport nil
   "Result window viewport captured when the edit buffer opened.")
@@ -139,7 +139,10 @@ where the result's query ran."
   "Field name for the current JSON sub-editor.")
 
 (defvar-local clutch-result-edit-json--whole-edit-p nil
-  "Non-nil when this JSON editor owns the whole result cell edit.")
+  "Non-nil when saving this JSON editor also stages its parent cell.")
+
+(defvar-local clutch-result-edit-json--apply nil
+  "Function that writes normalized JSON to the field in the parent buffer.")
 
 (defvar clutch--result-edit-mode-map
   (let ((map (make-sparse-keymap)))
@@ -323,10 +326,11 @@ name must match DETAILS exactly."
             (string-trim
              (buffer-substring-no-properties (point-min) (point-max)))))))
 
-(defun clutch-result-edit--metadata-tags ()
-  "Return short metadata tags for the current edit buffer."
-  (clutch-result--field-metadata-tags clutch-result-edit--column-def
-                                      clutch-result-edit--column-detail))
+(defun clutch--field-placeholder-overlay (pos label)
+  "Display LABEL at POS without inserting it in the editable value."
+  (let ((overlay (make-overlay pos pos nil t nil)))
+    (overlay-put overlay 'after-string (propertize label 'face 'clutch-null-face))
+    overlay))
 
 (defun clutch-result-edit--set-special-value (value)
   "Set special edit VALUE to nil, `null', or `default'.
@@ -344,9 +348,7 @@ not part of the buffer text."
               ('default (clutch--cell-placeholder-value
                          clutch--cell-default-placeholder))
               (_ (error "Unknown special edit value: %S" value))))
-           (ov (make-overlay (point-min) (point-min) nil t nil)))
-      (overlay-put ov 'after-string
-                   (propertize placeholder 'face 'clutch-null-face))
+           (ov (clutch--field-placeholder-overlay (point-min) placeholder)))
       (setq-local clutch-result-edit--special-placeholder-overlay ov))
     (goto-char (point-min))))
 
@@ -442,7 +444,8 @@ closing a cell editor; otherwise the Record keeps its current field."
 
 (defun clutch-result-edit--header-line ()
   "Build the edit-buffer header line."
-  (let* ((tags (clutch-result-edit--metadata-tags))
+  (let* ((tags (clutch-result--field-metadata-tags clutch-result-edit--column-def
+                                                clutch-result-edit--column-detail))
          (title (concat " Edit " clutch-result-edit--target-label
                         (when tags
                           (format " [%s]" (string-join tags " ")))))
@@ -504,21 +507,17 @@ closing a cell editor; otherwise the Record keeps its current field."
               (clutch-result-edit--current-validation-message))
   (clutch-result-edit--refresh-header-line))
 
-(defun clutch-result-edit--run-idle-validation (buffer)
-  "Validate edit BUFFER after an idle delay."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (setq-local clutch-result-edit--validation-timer nil)
-      (clutch-result-edit--validate-live))))
-
-(defun clutch-result-edit--schedule-validation ()
-  "Validate the current edit buffer after a short idle delay.
-All field types use the same delay so feedback timing is consistent."
+(defun clutch-result-edit--schedule-validation (validate)
+  "Run VALIDATE in the current buffer after the validation idle delay."
   (clutch-result-edit--cancel-validation-timer)
   (setq-local clutch-result-edit--validation-timer
               (run-with-idle-timer
                clutch-insert-validation-idle-delay nil
-               #'clutch-result-edit--run-idle-validation
+               (lambda (buffer)
+                 (when (buffer-live-p buffer)
+                   (with-current-buffer buffer
+                     (setq clutch-result-edit--validation-timer nil)
+                     (funcall validate))))
                (current-buffer))))
 
 (defun clutch-result-edit--after-change (_beg _end _len)
@@ -526,34 +525,46 @@ All field types use the same delay so feedback timing is consistent."
   (when (and clutch-result-edit--special-value
              (> (buffer-size) 0))
     (clutch-result-edit--set-special-value nil))
-  (clutch-result-edit--schedule-validation))
+  (clutch-result-edit--schedule-validation #'clutch-result-edit--validate-live))
 
 ;;;###autoload
 (defun clutch-result-edit-complete-field ()
-  "Complete the current edit buffer when the column has candidates."
+  "Complete the value in the current cell editor or insert field."
   (interactive)
-  (let ((handled (completion-at-point)))
-    (unless handled
-      (let* ((candidates (or (clutch-result-edit--field-candidates)
-                             (user-error "No completion candidates for %s"
-                                         clutch-result-edit--column-name)))
-             (current (buffer-substring-no-properties (point-min) (point-max)))
-             (choice (completing-read (format "%s: " clutch-result-edit--column-name)
-                                      candidates nil t current nil current)))
-        (erase-buffer)
-        (insert choice)))))
+  (unless (completion-at-point)
+    (let* ((insertp (derived-mode-p 'clutch--result-insert-major-mode))
+           (field (and insertp (clutch-result-insert--current-field-or-error)))
+           (name (if field (plist-get field :name) clutch-result-edit--column-name))
+           (detail (if field (plist-get field :detail) clutch-result-edit--column-detail))
+           (choices (or (clutch-result--field-candidates-from-detail detail)
+                        (user-error "No completion candidates for %s" name)))
+           (bounds (if field (clutch-result-insert--field-value-bounds field)
+                     (cons (point-min) (point-max))))
+           (current (buffer-substring-no-properties (car bounds) (cdr bounds)))
+           (choice (completing-read (format "%s: " name) choices nil t current nil current)))
+      (delete-region (car bounds) (cdr bounds))
+      (goto-char (car bounds))
+      (insert choice))))
 
 ;;;###autoload
 (defun clutch-result-edit-set-current-time ()
-  "Replace the current edit buffer contents with a current time value."
+  "Replace the current cell or insert field with a current time value."
   (interactive)
-  (let ((value (or (clutch-result-insert--current-time-value
-                    (plist-get clutch-result-edit--column-def :type-category))
-                   (user-error "Column %s is not a date/time field"
-                               clutch-result-edit--column-name))))
-    (erase-buffer)
-    (insert value)
-    (goto-char (point-max))))
+  (let* ((field (when (derived-mode-p 'clutch--result-insert-major-mode)
+                  (clutch-result-insert--current-field-or-error)))
+         (name (if field (plist-get field :name) clutch-result-edit--column-name))
+         (def (if field (or (plist-get field :column-def)
+                            (user-error "No column metadata for %s" name))
+                clutch-result-edit--column-def))
+         (value (or (clutch-result-insert--current-time-value (plist-get def :type-category))
+                    (user-error (if field "Field %s is not a date/time column"
+                                  "Column %s is not a date/time field")
+                                name)))
+         (bounds (if field (clutch-result-insert--field-value-bounds field)
+                   (cons (point-min) (point-max)))))
+    (delete-region (car bounds) (cdr bounds))
+    (goto-char (car bounds))
+    (insert value)))
 
 (defun clutch-result-edit-set-null ()
   "Set the current edit buffer to database NULL."
@@ -574,92 +585,60 @@ All field types use the same delay so feedback timing is consistent."
 
 ;;;###autoload
 (defun clutch-result-edit-json-field (&optional whole-edit-p)
-  "Open a dedicated JSON editor for the current edit buffer.
-When WHOLE-EDIT-P is non-nil, saving or canceling the JSON editor also saves or
-cancels the parent edit buffer."
+  "Open a JSON editor for the current cell.
+With WHOLE-EDIT-P, save or cancel the parent cell edit as well."
   (interactive)
   (unless (clutch-result-edit--json-editor-available-p)
     (user-error "Column %s is not JSON and current text is not a JSON object or array"
                 clutch-result-edit--column-name))
-  (let* ((parent-buf (current-buffer))
-         (field-name clutch-result-edit--column-name)
-         (parent-text (buffer-substring-no-properties (point-min) (point-max)))
-         (initial-text (clutch-result--json-normalize-string
-                        (string-trim parent-text)
-                        field-name))
-         (buf-name (format "*clutch-edit-json: %s*" clutch-result-edit--column-name)))
-    (let ((buf (clutch--open-json-sub-editor
-                buf-name initial-text field-name
-                #'clutch-result-edit-json-finish
-                #'clutch-result-edit-json-cancel)))
-      (with-current-buffer buf
-        (setq-local clutch-result-edit-json--parent-buffer parent-buf
-                    clutch-result-edit-json--field-name field-name
-                    clutch-result-edit-json--whole-edit-p whole-edit-p))
-      buf)))
-
-(defun clutch--finish-json-sub-editor (parent missing-message updater
-                                              &optional success-message)
-  "Close the current JSON sub-editor and apply UPDATER in PARENT.
-Signal MISSING-MESSAGE when PARENT is dead.  UPDATER runs in PARENT.
-When SUCCESS-MESSAGE is non-nil, echo it after returning to PARENT."
-  (unless (buffer-live-p parent)
-    (user-error "%s" missing-message))
-  (quit-window 'kill)
-  (with-current-buffer parent
-    (funcall updater))
-  (pop-to-buffer parent)
-  (when success-message
-    (message "%s" success-message)))
-
-(defun clutch--cancel-json-sub-editor (parent &optional restorer)
-  "Close the current JSON sub-editor and return to live PARENT.
-When RESTORER is non-nil, run it in PARENT before switching back."
-  (quit-window 'kill)
-  (when (buffer-live-p parent)
-    (with-current-buffer parent
-      (when restorer
-        (funcall restorer)))
-    (pop-to-buffer parent)))
+  (clutch--open-json-sub-editor
+   (format "*clutch-edit-json: %s*" clutch-result-edit--column-name)
+   (clutch-result--json-normalize-string
+    (string-trim (buffer-substring-no-properties (point-min) (point-max)))
+    clutch-result-edit--column-name)
+   clutch-result-edit--column-name
+   (lambda (value)
+     (erase-buffer)
+     (insert value)
+     (goto-char (point-min)))
+   whole-edit-p))
 
 ;;;###autoload
 (defun clutch-result-edit-json-finish ()
-  "Save the JSON sub-editor contents back to the parent edit buffer."
+  "Save the JSON draft to its parent field."
   (interactive)
   (let* ((parent clutch-result-edit-json--parent-buffer)
-         (field-name clutch-result-edit-json--field-name)
-         (raw (string-trim (buffer-substring-no-properties (point-min) (point-max))))
-         (value (clutch-result--json-normalize-string raw field-name)))
-    (if clutch-result-edit-json--whole-edit-p
-        (let ((editor (current-buffer)))
-          (unless (buffer-live-p parent)
-            (user-error "Edit buffer no longer exists"))
-          (with-current-buffer parent
-            (erase-buffer)
-            (insert value)
-            (goto-char (point-min))
-            (clutch-result-edit--finish-buffer editor)))
-      (clutch--finish-json-sub-editor
-       parent "Edit buffer no longer exists"
-       (lambda ()
-         (erase-buffer)
-         (insert value)
-         (goto-char (point-min)))
-       (format "Updated JSON for %s" field-name)))))
+         (field clutch-result-edit-json--field-name)
+         (apply-value clutch-result-edit-json--apply)
+         (whole clutch-result-edit-json--whole-edit-p)
+         (editor (current-buffer))
+         (value (clutch-result--json-normalize-string
+                 (string-trim (buffer-substring-no-properties (point-min) (point-max)))
+                 field)))
+    (unless (buffer-live-p parent)
+      (user-error "Parent edit buffer no longer exists"))
+    (unless whole (quit-window 'kill))
+    (with-current-buffer parent
+      (funcall apply-value value)
+      (if whole
+          (clutch-result-edit--finish-buffer editor)
+        (pop-to-buffer parent)
+        (when clutch--result-edit-mode (message "Updated JSON for %s" field))))))
 
 ;;;###autoload
 (defun clutch-result-edit-json-cancel ()
-  "Cancel JSON sub-editing and return to the parent edit buffer."
+  "Cancel the JSON draft and return to its parent."
   (interactive)
   (let ((parent clutch-result-edit-json--parent-buffer)
-        (whole-edit-p clutch-result-edit-json--whole-edit-p))
-    (if whole-edit-p
-        (progn
-          (quit-window 'kill)
-          (when (buffer-live-p parent)
-            (with-current-buffer parent
-              (clutch-result-edit--close-buffer t))))
-      (clutch--cancel-json-sub-editor parent))))
+        (whole clutch-result-edit-json--whole-edit-p))
+    (quit-window 'kill)
+    (when (buffer-live-p parent)
+      (with-current-buffer parent
+        (if whole
+            (clutch-result-edit--close-buffer t)
+          (when (derived-mode-p 'clutch--result-insert-major-mode)
+            (clutch-result-insert--normalize-point))
+          (pop-to-buffer parent))))))
 
 (defun clutch-result--edit-pending-insert (ridx)
   "Re-open staged insert at result row RIDX in the insert buffer."
@@ -1377,9 +1356,6 @@ Use \\[clutch-result-submit] in the result buffer to submit."
 (defvar-local clutch-result-insert--fields nil
   "Canonical field state for the current insert buffer.")
 
-(defvar-local clutch-result-insert--validation-timer nil
-  "Idle validation timer for the current insert buffer.")
-
 (defvar-local clutch-result-insert--pending-validation-fields nil
   "Names of insert fields changed since the last idle validation.")
 
@@ -1392,21 +1368,9 @@ Use \\[clutch-result-submit] in the result buffer to submit."
 (defvar-local clutch-result-insert--label-width 0
   "Display width reserved for insert field labels.")
 
-(defvar-local clutch-result-insert-json--parent-buffer nil
-  "Insert buffer that opened the current JSON editor.")
-
-(defvar-local clutch-result-insert-json--field-name nil
-  "Insert-field name edited by the current JSON editor.")
-
-(defun clutch-result-insert--cancel-validation-timer ()
-  "Cancel any pending insert-field validation timer."
-  (when (timerp clutch-result-insert--validation-timer)
-    (cancel-timer clutch-result-insert--validation-timer))
-  (setq-local clutch-result-insert--validation-timer nil))
-
 (defun clutch-result-insert--cleanup ()
   "Tear down timers and overlays owned by the current insert buffer."
-  (clutch-result-insert--cancel-validation-timer)
+  (clutch-result-edit--cancel-validation-timer)
   (when (overlayp clutch-result-insert--active-field-overlay)
     (delete-overlay clutch-result-insert--active-field-overlay))
   (when (overlayp clutch-result-insert--active-prefix-overlay)
@@ -1452,10 +1416,9 @@ Use \\[clutch-result-submit] in the result buffer to submit."
                        ('default "<default>")
                        (_ (when (and (plist-get field :provided)
                                      (string-empty-p (plist-get field :value)))
-                            "<empty string>")))))
-    (let ((ov (make-overlay marker marker nil t nil)))
-      (overlay-put ov 'after-string (propertize label 'face 'clutch-null-face))
-      (setf (plist-get field :special-overlay) ov))))
+                            "<empty>")))))
+    (setf (plist-get field :special-overlay)
+          (clutch--field-placeholder-overlay marker label))))
 
 (defun clutch-result-insert--set-special-value (value)
   "Set the current insert field to special VALUE: null, empty or default."
@@ -1571,29 +1534,19 @@ Use \\[clutch-result-submit] in the result buffer to submit."
       (clutch-result-insert--show-field-error field message)
     (clutch-result-insert--clear-field-error field)))
 
-(defun clutch-result-insert--run-idle-validation (buffer)
-  "Validate every insert field in BUFFER changed since the last idle run."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (setq-local clutch-result-insert--validation-timer nil)
-      (let ((field-names (reverse clutch-result-insert--pending-validation-fields)))
-        (setq-local clutch-result-insert--pending-validation-fields nil)
-        (dolist (field-name field-names)
-          (when-let* ((field (clutch-result-insert--field-state field-name)))
-            (clutch-result-insert--validate-field-live field)))))))
+(defun clutch-result-insert--validate-pending-fields ()
+  "Validate insert fields changed since the previous idle run."
+  (let ((names (nreverse clutch-result-insert--pending-validation-fields)))
+    (setq clutch-result-insert--pending-validation-fields nil)
+    (dolist (name names)
+      (when-let* ((field (clutch-result-insert--field-state name)))
+        (clutch-result-insert--validate-field-live field)))))
 
 (defun clutch-result-insert--schedule-field-validation (field)
-  "Validate structured FIELD after a short idle delay.
-All field types use the same delay so feedback timing is consistent."
-  (cl-pushnew (plist-get field :name)
-              clutch-result-insert--pending-validation-fields
+  "Queue FIELD for validation on idle."
+  (cl-pushnew (plist-get field :name) clutch-result-insert--pending-validation-fields
               :test #'equal)
-  (clutch-result-insert--cancel-validation-timer)
-  (setq-local clutch-result-insert--validation-timer
-              (run-with-idle-timer
-               clutch-insert-validation-idle-delay nil
-               #'clutch-result-insert--run-idle-validation
-               (current-buffer))))
+  (clutch-result-edit--schedule-validation #'clutch-result-insert--validate-pending-fields))
 
 (defun clutch-result-insert--after-change (beg _end _len)
   "Update the insert field containing the edit at BEG."
@@ -1647,13 +1600,15 @@ All field types use the same delay so feedback timing is consistent."
    (t
     (js-mode))))
 
-(defun clutch--open-json-sub-editor (buffer-name initial-text field-name finish-fn cancel-fn)
+(defun clutch--open-json-sub-editor (buffer-name initial-text field-name apply-value
+                                          &optional whole-edit-p)
   "Open a shared JSON sub-editor buffer and return it.
 BUFFER-NAME is the preferred name of the new draft.
 INITIAL-TEXT seeds the editor contents.
 FIELD-NAME is shown in the header line.
-FINISH-FN and CANCEL-FN become the local save and cancel bindings."
-  (let ((buf (generate-new-buffer buffer-name)))
+APPLY-VALUE writes to the parent field.  WHOLE-EDIT-P also stages the cell."
+  (let ((buf (generate-new-buffer buffer-name))
+        (parent (current-buffer)))
     (with-current-buffer buf
       (insert initial-text)
       (goto-char (point-min))
@@ -1662,10 +1617,14 @@ FINISH-FN and CANCEL-FN become the local save and cancel bindings."
             (json-pretty-print-buffer))
         (error nil))
       (clutch-result-insert--json-editor-mode)
+      (setq-local clutch-result-edit-json--parent-buffer parent
+                  clutch-result-edit-json--field-name field-name
+                  clutch-result-edit-json--apply apply-value
+                  clutch-result-edit-json--whole-edit-p whole-edit-p)
       (font-lock-ensure (point-min) (point-max))
       (let ((map (copy-keymap (or (current-local-map) (make-sparse-keymap)))))
-        (define-key map (kbd "C-c C-c") finish-fn)
-        (define-key map (kbd "C-c C-k") cancel-fn)
+        (define-key map (kbd "C-c C-c") #'clutch-result-edit-json-finish)
+        (define-key map (kbd "C-c C-k") #'clutch-result-edit-json-cancel)
         (use-local-map map))
       (setq-local header-line-format
                   (concat
@@ -1836,91 +1795,38 @@ next field.  Returns nil when no matching field exists."
   (clutch-result-insert-next-field))
 
 ;;;###autoload
-(defun clutch-result-insert-complete-field ()
-  "Complete the current insert field.
-First try standard `completion-at-point' so Corfu/Company can integrate.
-If nothing handles the completion, fall back to `completing-read'."
-  (interactive)
-  (let ((handled (completion-at-point)))
-    (unless handled
-      (let* ((field-name (or (clutch-result-insert--current-field-name)
-                             (user-error "Point is not on an insert field")))
-             (candidates (or (clutch-result-insert--field-candidates field-name)
-                             (user-error "No completion candidates for %s" field-name)))
-             (bounds (or (clutch-result-insert--current-field-value-bounds)
-                         (user-error "Cannot edit field %s" field-name)))
-             (current (buffer-substring-no-properties (car bounds) (cdr bounds)))
-             (choice (completing-read (format "%s: " field-name)
-                                      candidates nil t current nil current)))
-        (delete-region (car bounds) (cdr bounds))
-        (goto-char (car bounds))
-        (insert choice)))))
+(defalias 'clutch-result-insert-complete-field #'clutch-result-edit-complete-field)
 
 ;;;###autoload
-(defun clutch-result-insert-fill-current-time ()
-  "Replace the current insert field with a current date/time value."
-  (interactive)
-  (let* ((field-name (or (clutch-result-insert--current-field-name)
-                         (user-error "Point is not on an insert field")))
-         (col-def (or (clutch-result-insert--column-def field-name)
-                      (user-error "No column metadata for %s" field-name)))
-         (type-category (plist-get col-def :type-category))
-         (value (or (clutch-result-insert--current-time-value type-category)
-                    (user-error "Field %s is not a date/time column" field-name))))
-    (pcase-let ((`(,beg . ,end)
-                 (or (clutch-result-insert--current-field-value-bounds)
-                     (user-error "Cannot edit field %s" field-name))))
-      (delete-region beg end)
-      (goto-char beg)
-      (insert value))))
+(defalias 'clutch-result-insert-fill-current-time #'clutch-result-edit-set-current-time)
 
 ;;;###autoload
 (defun clutch-result-insert-edit-json-field ()
   "Open a dedicated editor for the JSON field at point."
   (interactive)
   (let* ((field (clutch-result-insert--current-field-or-error))
-         (field-name (plist-get field :name))
-         (raw (clutch-result-insert--field-value field))
-         (parent-buf (current-buffer)))
+         (name (plist-get field :name)))
     (unless (clutch-result-insert--json-field-p field)
-      (user-error "Field %s is not a JSON column" field-name))
-    (let ((buf (clutch--open-json-sub-editor
-                (format "*clutch-insert-json: %s.%s*"
-                        (clutch--table-key-name clutch-result-insert--table) field-name)
-                raw field-name
-                #'clutch-result-insert-json-finish #'clutch-result-insert-json-cancel)))
-      (with-current-buffer buf
-        (setq-local clutch-result-insert-json--parent-buffer parent-buf
-                    clutch-result-insert-json--field-name field-name))
-      buf)))
-
-;;;###autoload
-(defun clutch-result-insert-json-finish ()
-  "Save the JSON editor contents back to the parent insert buffer."
-  (interactive)
-  (let* ((parent clutch-result-insert-json--parent-buffer)
-         (field-name clutch-result-insert-json--field-name)
-         (raw (string-trim (buffer-substring-no-properties (point-min) (point-max))))
-         (value (clutch-result--json-normalize-string raw field-name)))
-    (clutch--finish-json-sub-editor
-     parent "Insert buffer no longer exists"
-     (lambda ()
-       (when-let* ((field (clutch-result-insert--field-state field-name))
-                   (bounds (clutch-result-insert--field-value-bounds field)))
+      (user-error "Field %s is not a JSON column" name))
+    (clutch--open-json-sub-editor
+     (format "*clutch-insert-json: %s.%s*"
+             (clutch--table-key-name clutch-result-insert--table) name)
+     (clutch-result-insert--field-value field) name
+     (lambda (value)
+       (when-let* ((target (clutch-result-insert--field-state name))
+                   (bounds (clutch-result-insert--field-value-bounds target)))
          (let ((inhibit-modification-hooks nil))
            (delete-region (car bounds) (cdr bounds))
            (goto-char (car bounds))
            (insert value)
-           (clutch-result-insert--validate-field-live field)
+           (clutch-result-insert--validate-field-live target)
            (clutch-result-insert--normalize-point)))))))
 
 ;;;###autoload
-(defun clutch-result-insert-json-cancel ()
-  "Cancel JSON field editing and return to the insert buffer."
-  (interactive)
-  (clutch--cancel-json-sub-editor
-   clutch-result-insert-json--parent-buffer
-   #'clutch-result-insert--normalize-point))
+(defalias 'clutch-result-insert-json-finish #'clutch-result-edit-json-finish)
+
+;;;###autoload
+(defalias 'clutch-result-insert-json-cancel #'clutch-result-edit-json-cancel)
 
 (defun clutch-result-insert--populate-buffer (&optional initial-field)
   "Render the insert fields and move to INITIAL-FIELD or the first field."

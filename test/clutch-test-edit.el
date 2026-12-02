@@ -1390,7 +1390,7 @@ idle validation should validate every field changed since the last run."
       (clutch-result-insert--open-buffer "shipping_incidents" result-buf)
       (with-current-buffer insert-buf
         (cl-flet ((run-idle-validation ()
-                    (let ((timer clutch-result-insert--validation-timer))
+                    (let ((timer clutch-result-edit--validation-timer))
                       (apply (timer--function timer) (timer--args timer)))))
           (clutch-test--goto-insert-field-value "impact_score")
           (insert "x")
@@ -1441,8 +1441,9 @@ idle validation should validate every field changed since the last run."
                    (should scheduled)
                    (should (= (car scheduled)
                               clutch-insert-validation-idle-delay))
-                   (should (eq (cadr scheduled)
-                               #'clutch-result-insert--run-idle-validation))
+                   (apply (cadr scheduled) (caddr scheduled))
+                   (should (plist-get (clutch-result-insert--field-state "postmortem")
+                                      :error-message))
                    (should (equal (caddr scheduled)
                                   (list (current-buffer))))))))
             ('edit
@@ -1453,11 +1454,11 @@ idle validation should validate every field changed since the last run."
                            '(:name "payload" :type-category json)
                            clutch-result-edit--column-detail
                            '(:name "payload" :type "json"))
-               (clutch-result-edit--schedule-validation)
+               (insert "{")
                (should scheduled)
                (should (= (car scheduled) clutch-insert-validation-idle-delay))
-               (should (eq (cadr scheduled)
-                           #'clutch-result-edit--run-idle-validation))
+               (apply (cadr scheduled) (caddr scheduled))
+               (should clutch-result-edit--error-message)
                (should (equal (caddr scheduled)
                               (list (current-buffer))))))))))))
 
@@ -1727,8 +1728,7 @@ from closing."
                      clutch-result-insert-json-finish))
     (ert-info ((symbol-name command))
       (with-temp-buffer
-        (setq-local clutch-result-edit-json--field-name "payload"
-                    clutch-result-insert-json--field-name "payload")
+        (setq-local clutch-result-edit-json--field-name "payload")
         (insert "{")
         (should (equal
                  (should-error (call-interactively command) :type 'user-error)
@@ -2029,7 +2029,7 @@ alias, quoted, qualified or through a CTE."
         (with-current-buffer insert-buf
           (clutch-test--goto-insert-field-value "payload")
           (funcall (car case))
-          (clutch-result-insert--run-idle-validation insert-buf)
+          (with-current-buffer insert-buf (clutch-result-insert--validate-pending-fields))
           (should (equal (clutch-result-insert--parse-fields) (cadr case))))
         (kill-buffer insert-buf)
         (clutch-result-insert--open-buffer "audit" result-buf (cadr case))
