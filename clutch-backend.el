@@ -378,11 +378,10 @@ or change at runtime, such as MySQL's NO_BACKSLASH_ESCAPES mode.")
 
 (cl-defmethod clutch-db-connection-sql-dialect ((conn t))
   "Return the registered `clutch-db-sql-dialect' rules for CONN, or nil."
-  (when conn
-    (let ((backend (clutch-db-backend-key conn)))
-      (or (plist-get (clutch-backend-feature backend) :sql-dialect)
-          (clutch-db-sql-dialect
-           (clutch-backend-sql-product backend))))))
+  (when-let* ((backend (and conn (clutch-db-backend-key conn)))
+              (features (clutch-backend-feature backend)))
+    (or (plist-get features :sql-dialect)
+        (clutch-db-sql-dialect (plist-get features :sql-product)))))
 
 (defun clutch-db-sql-skip-literal-or-comment (sql pos &optional identifiers dialect)
   "If POS in SQL is at a string literal or comment, return position past it.
@@ -2208,19 +2207,15 @@ When absent, non-scalar values fall back to `format' with `%S'."
   (cond
    ((null value) "NULL")
    ((numberp value) (number-to-string value))
-   ((stringp value) (clutch-db-escape-literal conn value))
-   ((clutch-db-format-temporal value)
-    (clutch-db-escape-literal conn (clutch-db-format-temporal value)))
-   ((or (hash-table-p value) (vectorp value))
-    (clutch-db-escape-literal
-     conn
-     (clutch--json-serialize-text value "parameter value")))
    (t
     (clutch-db-escape-literal
      conn
-     (if fallback-format-fn
-         (funcall fallback-format-fn value)
-       (format "%S" value))))))
+     (cond ((stringp value) value)
+           ((clutch-db-format-temporal value))
+           ((or (hash-table-p value) (vectorp value))
+            (clutch--json-serialize-text value "parameter value"))
+           (fallback-format-fn (funcall fallback-format-fn value))
+           (t (format "%S" value)))))))
 
 (cl-defgeneric clutch-db-value-to-typed-literal
     (conn value type fallback-format-fn)

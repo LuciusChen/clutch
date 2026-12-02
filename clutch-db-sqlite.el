@@ -126,43 +126,28 @@ Leading comments are stripped first: routing a commented SELECT to
                         trimmed)
         (clutch-db-sql-find-top-level-clause sql "RETURNING"))))
 
-(defun clutch-db-sqlite--run-select (conn sql &optional values)
-  "Execute a SELECT-like SQL on CONN with optional VALUES.
-Return a `clutch-db-result'."
-  (let* ((raw      (sqlite-select (clutch-db-sqlite-conn-handle conn)
-                                  sql values 'full))
-         (col-names (car raw))
-         (rows     (cdr raw))
-         (cols     (clutch-db-sqlite--columns-from-names col-names rows)))
-    (make-clutch-db-result
-     :connection conn :columns cols :rows rows
-     :affected-rows nil :last-insert-id nil :warnings nil)))
-
-(defun clutch-db-sqlite--run-dml (conn sql &optional values)
-  "Execute a DML SQL on CONN with optional VALUES.
-Return a `clutch-db-result'."
-  (make-clutch-db-result
-   :connection conn :columns nil :rows nil
-   :affected-rows (sqlite-execute (clutch-db-sqlite-conn-handle conn) sql values)
-   :last-insert-id nil :warnings nil))
+(defun clutch-db-sqlite--execute (conn sql &optional values)
+  "Execute SQL on CONN with optional bound VALUES and return its result."
+  (let ((handle (clutch-db-sqlite-conn-handle conn)))
+    (clutch-db--translate-library-error sqlite-error
+      (if (clutch-db-sqlite--select-p sql)
+          (let* ((raw (sqlite-select handle sql values 'full))
+                 (rows (cdr raw)))
+            (make-clutch-db-result
+             :connection conn :rows rows
+             :columns (clutch-db-sqlite--columns-from-names (car raw) rows)))
+        (make-clutch-db-result
+         :connection conn :affected-rows (sqlite-execute handle sql values))))))
 
 ;;;; Query methods
 
 (cl-defmethod clutch-db-query ((conn clutch-db-sqlite-conn) sql)
   "Execute SQL on SQLite CONN, returning a `clutch-db-result'."
-  (clutch-db--translate-library-error sqlite-error
-    (if (clutch-db-sqlite--select-p sql)
-        (clutch-db-sqlite--run-select conn sql)
-      (clutch-db-sqlite--run-dml conn sql))))
+  (clutch-db-sqlite--execute conn sql))
 
 (cl-defmethod clutch-db-execute-params ((conn clutch-db-sqlite-conn) sql params)
   "Execute parameterized SQL on SQLite CONN with PARAMS."
-  (clutch-db--translate-library-error sqlite-error
-    (if (clutch-db-sqlite--select-p sql)
-        (clutch-db-sqlite--run-select
-         conn sql (clutch-db-param-values params))
-      (clutch-db-sqlite--run-dml
-       conn sql (clutch-db-param-values params)))))
+  (clutch-db-sqlite--execute conn sql (clutch-db-param-values params)))
 
 (cl-defmethod clutch-db-call-with-atomic-batch
   ((conn clutch-db-sqlite-conn) function)

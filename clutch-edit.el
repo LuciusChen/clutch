@@ -283,19 +283,9 @@ name must match DETAILS exactly."
       (push "bool" tags))
     (when (clutch-result--field-json-p col-def detail)
       (push "json" tags))
-    (when (eq type-category 'date)
-      (push "date" tags))
-    (when (eq type-category 'time)
-      (push "time" tags))
-    (when (eq type-category 'datetime)
-      (push "datetime" tags))
+    (when (memq type-category '(date time datetime))
+      (push (symbol-name type-category) tags))
     (nreverse tags)))
-
-(defun clutch-result--field-validation-message (field-name value col-def detail)
-  "Validate FIELD-NAME/VALUE for COL-DEF/DETAIL.
-Return nil when validation succeeds, or signal `user-error' when invalid."
-  (clutch-result--validate-field-value field-name value col-def detail)
-  nil)
 
 (defun clutch-result-edit--field-candidates ()
   "Return completion candidates for the current edit buffer, or nil."
@@ -501,7 +491,7 @@ closing a cell editor; otherwise the Record keeps its current field."
       (if clutch-result-edit--special-value
           (clutch-result-edit--validate-special-value
            clutch-result-edit--special-value)
-        (clutch-result--field-validation-message
+        (clutch-result--validate-field-value
          clutch-result-edit--column-name
          (string-trim-right (buffer-string))
          clutch-result-edit--column-def
@@ -1572,7 +1562,7 @@ Use \\[clutch-result-submit] in the result buffer to submit."
          (col-def (plist-get field :column-def)))
     (when (and (plist-get field :provided) (not (plist-get field :special-value)))
       (condition-case err
-          (clutch-result--field-validation-message name value col-def detail)
+          (clutch-result--validate-field-value name value col-def detail)
         (user-error (error-message-string err))))))
 
 (defun clutch-result-insert--validate-field-live (field)
@@ -2264,11 +2254,9 @@ Omit untouched blank fields; retain explicit empty strings and SQL NULL."
 (defun clutch-result-insert--validate-json (field-name value)
   "Signal `user-error' when VALUE is not valid JSON for FIELD-NAME."
   (condition-case nil
-      (progn
-        (ignore (json-parse-string value :object-type 'alist
-                                   :array-type 'list
-                                   :null-object nil))
-        t)
+      (ignore (json-parse-string value :object-type 'alist
+                                 :array-type 'list
+                                 :null-object nil))
     (error
      (user-error "Field %s expects valid JSON" field-name))))
 
@@ -2321,7 +2309,7 @@ Omit untouched blank fields; retain explicit empty strings and SQL NULL."
   (string-match-p clutch-db-number-regexp value))
 
 (defun clutch-result--validate-field-value (field-name value col-def detail)
-  "Validate VALUE for FIELD-NAME using COL-DEF and schema DETAIL."
+  "Validate VALUE for FIELD-NAME using COL-DEF and DETAIL.  Return nil on success."
   (when (and detail value)
     (let* ((type-category (plist-get col-def :type-category))
            (type (downcase (or (plist-get detail :type) "")))
