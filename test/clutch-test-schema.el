@@ -371,7 +371,7 @@ MySQL access errors name the host pattern, as in \\='u\\='@\\='%\\='."
                (should (= calls 1)))
            (should-not (clutch--column-details-cached-p conn "users")))
          (when (memq case '(stale-ticket cleared-active))
-           (should (equal (car (clutch--column-details-active conn))
+           (should (equal (car (gethash conn clutch--column-details-active-cache))
                           "orders"))))))))
 
 (ert-deftest clutch-test-load-fk-info-is-cache-first-and-async ()

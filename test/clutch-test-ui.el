@@ -1088,7 +1088,7 @@ Clearing a table by name drops both, and no other table."
       (dolist (key (list "people" qualified "orders"))
         (clutch--set-table-metadata conn key :column-details (list key)))
       (clutch--set-table-metadata conn (cons "public" "people") :comment "c")
-      (clutch--set-column-details-queue conn (list qualified "orders"))
+      (puthash conn (list qualified "orders") clutch--column-details-queue-cache)
       (should (equal (clutch--cached-column-details conn qualified)
                      (list qualified)))
       (clutch--clear-table-metadata-caches conn "people")
@@ -1096,7 +1096,7 @@ Clearing a table by name drops both, and no other table."
       (should-not (clutch--column-details-cached-p conn qualified))
       (should-not (clutch--table-metadata conn (cons "public" "people")))
       (should (clutch--column-details-cached-p conn "orders"))
-      (should (equal (clutch--column-details-queue conn) '("orders"))))))
+      (should (equal (gethash conn clutch--column-details-queue-cache) '("orders"))))))
 
 (ert-deftest clutch-test-row-identity-cache-key-runs-no-query ()
   "Keying the cache must not query the connection.

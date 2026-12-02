@@ -436,37 +436,6 @@ schema switching, and any statement that returns no result set."
                  conn name (plist-get entry :schema))
            :comment-status))))))
 
-(defun clutch--column-details-queue (conn)
-  "Return the async column-details queue for CONN."
-  (gethash conn clutch--column-details-queue-cache))
-
-(defun clutch--set-column-details-queue (conn queue)
-  "Store async column-details QUEUE for CONN."
-  (puthash conn queue clutch--column-details-queue-cache))
-
-(defun clutch--column-details-active (conn)
-  "Return the active async column-details fetch for CONN, or nil."
-  (gethash conn clutch--column-details-active-cache))
-
-(defun clutch--set-column-details-active (conn table ticket)
-  "Record TABLE/TICKET as the active async column-details fetch for CONN."
-  (puthash conn (cons table ticket)
-           clutch--column-details-active-cache))
-
-(defun clutch--clear-column-details-active (conn)
-  "Clear the active async column-details fetch for CONN."
-  (remhash conn clutch--column-details-active-cache))
-
-(defun clutch--finish-stale-column-details-callback (conn table ticket)
-  "Release stale TABLE/TICKET work on CONN and resume its details queue."
-  (let ((active (clutch--column-details-active conn)))
-    (when (or (null active)
-              (and (equal (car active) table)
-                   (eql (cdr active) ticket)))
-      (when active
-        (clutch--clear-column-details-active conn))
-      (clutch--drain-column-details-async conn))))
-
 (defun clutch--install-schema-cache (conn table-names ticket)
   "Install TABLE-NAMES for CONN if its refresh TICKET is still current."
   (when (clutch--schema-refresh-ticket-current-p conn ticket)
@@ -613,52 +582,42 @@ identify the request."
     nil))
 
 (defun clutch--start-table-metadata-request
-    (conn key table status-property op fetch install &optional report-error)
-  "Start one independent async metadata request for TABLE on CONN.
-KEY and STATUS-PROPERTY locate its state.  OP labels diagnostics.  FETCH is
-called with CONN, TABLE, a success callback, and an error callback.  INSTALL
-stores the successful value.  REPORT-ERROR, when non-nil, handles an error
-message after its failed state is recorded."
-  (let ((ticket (clutch--begin-metadata-ticket)))
-    (clutch--set-metadata-status
-     conn key status-property 'loading nil ticket)
+    (conn key table status-property op fetch install &optional report-error queued-ticket)
+  "Read TABLE metadata on CONN via FETCH and pass its value to INSTALL.
+KEY and STATUS-PROPERTY locate the request; OP labels diagnostics.
+REPORT-ERROR receives a failure message.  QUEUED-TICKET identifies an
+already queued column-details request, whose completion releases its slot."
+  (let ((ticket (or queued-ticket (clutch--begin-metadata-ticket))))
+    (clutch--set-metadata-status conn key status-property 'loading nil ticket)
     (cl-labels
-        ((failed (message)
-           (when (clutch--metadata-callback-current-p
-                  conn ticket
-                  (clutch--metadata-status conn key status-property)
-                  table op "error")
-             (clutch--set-metadata-status
-              conn key status-property 'failed message ticket)
-             (clutch--metadata-debug-table-event conn op "error" table message)
-             (when report-error (funcall report-error message))
-             (clutch--notify-metadata-state-changed conn))))
-      (let ((started
-             (condition-case error-data
-                 (funcall
-                  fetch conn table
-                  (lambda (value)
-                    (when (clutch--metadata-callback-current-p
-                           conn ticket
-                           (clutch--metadata-status conn key status-property)
-                           table op "result")
-                      (clutch--metadata-debug-table-event
-                       conn op "success" table
-                       (format "Loaded %s for %s" op
-                               (clutch--table-key-label table)))
-                      (clutch--clear-metadata-status conn key status-property)
-                      (funcall install value)
-                      (clutch--notify-metadata-state-changed conn)))
-                  #'failed)
-               (error
-                (failed (error-message-string error-data))
-                t))))
-        (when started
-          (clutch--metadata-debug-table-event
-           conn op "submit" table
-           (format "Queued background %s for %s" op
-                   (clutch--table-key-label table))))
-        started))))
+        ((finish (value message)
+           (let ((current (clutch--metadata-callback-current-p
+                           conn ticket (clutch--metadata-status conn key status-property)
+                           table op (if message "error" "result"))))
+             (when (and queued-ticket
+                        (eql ticket (cdr (gethash conn clutch--column-details-active-cache))))
+               (remhash conn clutch--column-details-active-cache))
+             (when current
+               (if message
+                   (progn
+                     (clutch--set-metadata-status conn key status-property 'failed message ticket)
+                     (clutch--metadata-debug-table-event conn op "error" table message)
+                     (when report-error (funcall report-error message)))
+                 (clutch--clear-metadata-status conn key status-property)
+                 (clutch--metadata-debug-table-event
+                  conn op "success" table (format "Loaded %s for %s" op (clutch--table-key-label table)))
+                 (funcall install value))
+               (clutch--notify-metadata-state-changed conn))
+             (when queued-ticket (clutch--drain-column-details-async conn)))))
+      (when (condition-case err
+                (funcall fetch conn table
+                         (lambda (value) (finish value nil))
+                         (lambda (message) (finish nil message)))
+              (error (finish nil (error-message-string err)) t))
+        (clutch--metadata-debug-table-event
+         conn op "submit" table
+         (format "Queued background %s for %s" op (clutch--table-key-label table)))
+        t))))
 
 (defun clutch--ensure-columns-async (conn schema table &optional async-only)
   "Queue a column-name fetch for TABLE in SCHEMA on CONN when needed.
@@ -731,78 +690,28 @@ or nil on error.  When STRICT is non-nil, signal `clutch-db-error'."
              nil)))))))
 
 (defun clutch--drain-column-details-async (conn)
-  "Start the next queued async column-details fetch for CONN."
-  (unless (or (clutch--column-details-active conn)
+  "Start the next queued column-details request on CONN."
+  (unless (or (gethash conn clutch--column-details-active-cache)
               (not (clutch-db-live-p conn)))
-    (when-let* ((queue (clutch--column-details-queue conn))
+    (when-let* ((queue (gethash conn clutch--column-details-queue-cache))
                 (table (car queue))
-                (ticket
-                 (plist-get
-                  (clutch--metadata-status
-                   conn table :column-details-status)
-                  :ticket)))
-      (clutch--set-column-details-queue conn (cdr queue))
-      (clutch--set-column-details-active conn table ticket)
-      (clutch--set-metadata-status
-       conn table :column-details-status 'loading nil ticket)
-      (let ((started
-             (clutch--table-metadata-async
-              #'clutch-db-column-details-async conn table
-              (lambda (details)
-                (if (clutch--metadata-callback-current-p
-                     conn ticket
-                     (clutch--metadata-status
-                      conn table :column-details-status)
-                     table "column-details" "column-detail result")
-                    (progn
-                      (clutch--metadata-debug-table-event
-                       conn "column-details" "success" table
-                       (format "Loaded %d column details for %s"
-                               (length details)
-                               (clutch--table-key-label table)))
-                      (clutch--set-table-metadata
-                       conn table :column-details details)
-                      (clutch--clear-metadata-status
-                       conn table :column-details-status)
-                      (clutch--clear-column-details-active conn)
-                      (run-hook-with-args
-                       'clutch--table-metadata-updated-hook
-                       conn table 'column-details)
-                      (clutch--notify-metadata-state-changed conn)
-                      (clutch--drain-column-details-async conn))
-                  (clutch--finish-stale-column-details-callback
-                   conn table ticket)))
-              (lambda (message)
-                (if (clutch--metadata-callback-current-p
-                     conn ticket
-                     (clutch--metadata-status
-                      conn table :column-details-status)
-                     table "column-details" "column-detail error")
-                    (progn
-                      (clutch--set-metadata-status
-                       conn table :column-details-status
-                       'failed message ticket)
-                      (clutch--metadata-debug-table-event
-                       conn "column-details" "error" table message)
-                      (clutch--clear-column-details-active conn)
-                      (clutch--notify-metadata-state-changed conn)
-                      (clutch--drain-column-details-async conn))
-                  (clutch--finish-stale-column-details-callback
-                   conn table ticket))))))
-        (when started
-          (clutch--metadata-debug-table-event
-           conn "column-details" "submit" table
-           (format "Queued background column-detail preheat for %s"
-                   (clutch--table-key-label table))))
-        (unless started
-          (clutch--ensure-column-details conn table)
-          (clutch--clear-column-details-active conn)
-          (when (clutch--column-details-cached-p conn table)
-            (run-hook-with-args
-             'clutch--table-metadata-updated-hook
-             conn table 'column-details))
-          (clutch--notify-metadata-state-changed conn)
-          (clutch--drain-column-details-async conn))))))
+                (ticket (plist-get (clutch--metadata-status conn table :column-details-status)
+                                   :ticket)))
+      (puthash conn (cdr queue) clutch--column-details-queue-cache)
+      (puthash conn (cons table ticket) clutch--column-details-active-cache)
+      (unless (clutch--start-table-metadata-request
+               conn table table :column-details-status "column-details"
+               (apply-partially #'clutch--table-metadata-async #'clutch-db-column-details-async)
+               (lambda (details)
+                 (clutch--set-table-metadata conn table :column-details details)
+                 (run-hook-with-args 'clutch--table-metadata-updated-hook conn table 'column-details))
+               nil ticket)
+        (clutch--ensure-column-details conn table)
+        (remhash conn clutch--column-details-active-cache)
+        (when (clutch--column-details-cached-p conn table)
+          (run-hook-with-args 'clutch--table-metadata-updated-hook conn table 'column-details))
+        (clutch--notify-metadata-state-changed conn)
+        (clutch--drain-column-details-async conn)))))
 
 (defun clutch--ensure-column-details-async (conn table)
   "Queue an async column-detail fetch for TABLE on CONN when needed."
@@ -815,9 +724,8 @@ or nil on error.  When STRICT is non-nil, signal `clutch-db-error'."
                 (memq state '(queued loading)))
       (clutch--set-metadata-status
        conn table :column-details-status 'queued nil ticket)
-      (clutch--set-column-details-queue
-       conn
-       (append (clutch--column-details-queue conn) (list table)))
+      (puthash conn (append (gethash conn clutch--column-details-queue-cache) (list table))
+               clutch--column-details-queue-cache)
       (clutch--drain-column-details-async conn)
       t)))
 

@@ -559,19 +559,41 @@ pre-rendered text."
         (plist-get entry :tables))
        t))))
 
+(defun clutch--refresh-connection-ui (conn &optional transaction-only)
+  "Refresh status in buffers attached to CONN.
+With TRANSACTION-ONLY, update transaction indicators and preserve the header.
+Schema notifications may revert derived views; a broken view should not
+stop the metadata request that triggered the notification."
+  (cl-flet ((refresh ()
+              (when (or (not transaction-only) (derived-mode-p 'clutch-result-mode))
+                (clutch--refresh-connection-render-state))
+              (cond
+               ((derived-mode-p 'clutch-result-mode)
+                (clutch--refresh-result-status-line transaction-only))
+               ((clutch--query-buffer-p)
+                (unless transaction-only (clutch--update-console-buffer-name))
+                (clutch--update-mode-line))
+               ((derived-mode-p 'clutch-repl-mode) (clutch--update-mode-line))
+               (transaction-only nil)
+               ((derived-mode-p 'clutch-er-mode) (clutch--update-mode-line t))
+               ;; The parent result redraws Record when its links change.
+               ((derived-mode-p 'clutch-record-mode) (force-mode-line-update))
+               ((and (local-variable-p 'revert-buffer-function) revert-buffer-function)
+                (revert-buffer t t)))))
+    (when conn
+      (dolist (buf (buffer-list))
+        (when (and (buffer-live-p buf)
+                   (eq (buffer-local-value 'clutch-connection buf) conn))
+          (with-current-buffer buf
+            (if transaction-only (refresh)
+              (condition-case err (refresh)
+                (error
+                 (message "Could not update %s after a schema change: %s"
+                          (buffer-name) (error-message-string err)))))))))))
+
 (defun clutch--refresh-transaction-ui (conn)
-  "Refresh transaction indicators for buffers attached to CONN."
-  (dolist (buf (buffer-list))
-    (with-current-buffer buf
-      (when (and clutch-connection
-                 (eq clutch-connection conn))
-        (cond
-         ((derived-mode-p 'clutch-result-mode)
-          (clutch--refresh-connection-render-state)
-          (clutch--refresh-result-status-line t))
-         ((or (clutch--query-buffer-p)
-              (derived-mode-p 'clutch-repl-mode))
-          (clutch--update-mode-line)))))))
+  "Refresh the transaction indicators on CONN."
+  (clutch--refresh-connection-ui conn t))
 
 (defun clutch--set-tx-dirty (conn)
   "Mark CONN as having uncommitted DML."
@@ -1077,7 +1099,6 @@ Also remember PARAMS and PRODUCT."
   "Prime metadata and refresh UI after CONN has been rebound to buffers."
   (clutch--prime-schema-cache conn)
   (clutch--refresh-schema-status-ui conn)
-  (clutch--refresh-transaction-ui conn)
   conn)
 
 (defun clutch--build-replacement-conn (old-conn params)
@@ -1186,41 +1207,7 @@ finishes before the command uses the session."
 
 ;;;; Schema and metadata status UI
 
-(defun clutch--refresh-schema-status-ui (conn)
-  "Refresh mode-line or status line in buffers attached to CONN.
-A buffer that fails to refresh is reported and skipped: this runs inside the
-schema status change itself, and an error here would end the refresh that
-caused it."
-  (when conn
-    (dolist (buf (buffer-list))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (when (eq clutch-connection conn)
-            (condition-case err
-                (progn
-                  (clutch--refresh-connection-render-state)
-                  (cond
-                   ((derived-mode-p 'clutch-result-mode)
-                    (clutch--refresh-result-status-line))
-                   ((clutch--query-buffer-p)
-                    (clutch--update-console-buffer-name)
-                    (clutch--update-mode-line))
-                   ((derived-mode-p 'clutch-er-mode)
-                    (clutch--update-mode-line t))
-                   ((derived-mode-p 'clutch-repl-mode)
-                    (clutch--update-mode-line))
-                   ;; The parent result redraws Record when its links change.
-                   ((derived-mode-p 'clutch-record-mode) (force-mode-line-update))
-                   ;; Newer Emacs versions give every buffer the inherited
-                   ;; default `revert-buffer--default', including non-file
-                   ;; buffers.  Only a buffer-local function represents an
-                   ;; intentional derived-view refresh contract here.
-                   ((and (local-variable-p 'revert-buffer-function)
-                         revert-buffer-function)
-                    (revert-buffer t t))))
-              (error
-               (message "Could not update %s after a schema change: %s"
-                        (buffer-name) (error-message-string err))))))))))
+(defalias 'clutch--refresh-schema-status-ui #'clutch--refresh-connection-ui)
 
 (add-hook 'clutch--metadata-state-changed-hook
           #'clutch--refresh-schema-status-ui)

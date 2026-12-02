@@ -833,11 +833,16 @@ need their statement starts computed."
                 before)
         (cons (or start 0) (or (car breaks) (length text)))))))
 
+(defun clutch-db-sql--skip-space (text pos &optional end)
+  "Skip whitespace from POS in TEXT up to END, leaving comments intact."
+  (let ((end (or end (length text))))
+    (while (and (< pos end) (memq (aref text pos) '(?\s ?\t ?\r ?\n)))
+      (cl-incf pos))
+    pos))
+
 (defun clutch-db-sql--trim-bounds (text beg end)
   "Return non-whitespace bounds in TEXT between BEG and END, or nil."
-  (while (and (< beg end)
-              (memq (aref text beg) '(?\s ?\t ?\r ?\n)))
-    (cl-incf beg))
+  (setq beg (clutch-db-sql--skip-space text beg end))
   (while (and (< beg end)
               (memq (aref text (1- end)) '(?\s ?\t ?\r ?\n)))
     (cl-decf end))
