@@ -636,19 +636,31 @@ Unlike `clutch-jdbc--recv-response', this never kills the agent process."
     (remhash id clutch-jdbc--async-callbacks)
     (car reply)))
 
-(defun clutch-jdbc--rpc (conn op params &optional timeout-seconds)
-  "Send OP with PARAMS for CONN and return the result plist.
-CONN is nil only for connection-independent operations such as connect.
-TIMEOUT-SECONDS overrides the default wait time.  Signals
-`clutch-db-error' on agent-reported errors."
+(defun clutch-jdbc--rpc (conn op params &optional timeout-seconds foreground)
+  "Send OP with PARAMS and return its decoded reply within TIMEOUT-SECONDS.
+CONN is nil for agent-wide operations.  FOREGROUND keeps the request id
+available for cancellation until its reply has been handled."
   (if conn
       (setq conn (clutch-jdbc--require-current-connection conn))
     (clutch-jdbc--ensure-agent))
   (let* ((id (clutch-jdbc--send op params))
          (timeout (or timeout-seconds
-                      (and conn (clutch-jdbc--conn-rpc-timeout conn))))
-         (response (clutch-jdbc--recv-response id timeout op conn)))
-    (clutch-jdbc--response-result-or-signal conn op response)))
+                      (and conn (clutch-jdbc--conn-rpc-timeout conn)))))
+    (when foreground (puthash conn id clutch-jdbc--busy-request-ids))
+    (unwind-protect
+        (condition-case nil
+            (clutch-jdbc--response-result-or-signal
+             conn op (clutch-jdbc--recv-response id timeout op conn))
+          (quit
+           (when (and foreground (clutch-jdbc--sqlserver-conn-p conn))
+             (setf (clutch-jdbc-conn-params conn)
+                   (plist-put (clutch-jdbc-conn-params conn) :catalog nil)))
+           ;; A late foreground reply can no longer confirm the database.
+           ;; Leave its id for C-g to cancel the abandoned request.
+           (setq foreground nil)
+           (signal 'quit nil)))
+      (when (and foreground (eql (gethash conn clutch-jdbc--busy-request-ids) id))
+        (remhash conn clutch-jdbc--busy-request-ids)))))
 
 (defun clutch-jdbc--rpc-error-message (op response)
   "Return a user-facing error string for OP from RESPONSE."
@@ -753,29 +765,9 @@ belong to the same agent process as its registered owner."
     owner))
 
 (defun clutch-jdbc--rpc-on-conn (conn op params &optional timeout-seconds)
-  "Send OP with PARAMS while tracking the in-flight request for CONN.
-TIMEOUT-SECONDS overrides CONN's RPC timeout."
-  (setq conn (clutch-jdbc--require-current-connection conn))
-  (let* ((id (clutch-jdbc--send op params))
-         (timeout (or timeout-seconds (clutch-jdbc--conn-rpc-timeout conn)))
-         (clear-request-id t)
-         response)
-    (puthash conn id clutch-jdbc--busy-request-ids)
-    (unwind-protect
-        (condition-case nil
-            (progn
-              (setq response (clutch-jdbc--recv-response id timeout op conn))
-              (clutch-jdbc--response-result-or-signal conn op response))
-          (quit
-           ;; The late foreground reply can no longer confirm the database.
-           (when (clutch-jdbc--sqlserver-conn-p conn)
-             (setf (clutch-jdbc-conn-params conn)
-                   (plist-put (clutch-jdbc-conn-params conn) :catalog nil)))
-           (setq clear-request-id nil)
-           (signal 'quit nil)))
-      (when (and clear-request-id
-                 (eql (gethash conn clutch-jdbc--busy-request-ids) id))
-        (remhash conn clutch-jdbc--busy-request-ids)))))
+  "Run foreground OP with PARAMS on CONN, tracking its id for cancellation.
+TIMEOUT-SECONDS overrides the connection's deadline."
+  (clutch-jdbc--rpc conn op params timeout-seconds t))
 
 (defun clutch-jdbc--rpc-async (op params callback &optional errback timeout-seconds conn)
   "Send OP with PARAMS to the agent asynchronously.
@@ -950,10 +942,9 @@ property even when the URL includes a default auth database."
 
 (defun clutch-jdbc--mongodb-driver-p (driver params)
   "Return non-nil when DRIVER/PARAMS represent MongoDB SQL Interface JDBC."
-  (or (and (eq driver 'mongodb)
-           (clutch-backend-jdbc-transport-p 'mongodb params))
-      (clutch-jdbc--sql-interface-jdbc-url-p
-       (plist-get params :url))))
+  ;; The connect path checks MongoDB's SQL surface when resolving DRIVER.
+  (or (eq driver 'mongodb)
+      (clutch-jdbc--sql-interface-jdbc-url-p (plist-get params :url))))
 
 (defun clutch-jdbc--manual-commit-capable-p (driver params)
   "Return non-nil when DRIVER/PARAMS can expose JDBC transaction controls."
@@ -961,22 +952,10 @@ property even when the URL includes a default auth database."
            (clutch-jdbc--mongodb-driver-p driver params))))
 
 (defun clutch-jdbc--manual-commit-mode (driver params)
-  "Return non-nil when DRIVER with PARAMS should use manual-commit mode.
-Oracle defaults to manual-commit when `clutch-jdbc-oracle-manual-commit' is
-non-nil.  Any driver opts in explicitly via `:manual-commit t' in PARAMS."
-  (cond
-   ((not (clutch-jdbc--manual-commit-capable-p driver params))
-    (when (plist-get params :manual-commit)
-      (signal 'clutch-db-error
-              (list (if (eq driver 'cassandra)
-                        "Cassandra JDBC does not support Clutch manual-commit controls"
-                      "MongoDB JDBC does not support Clutch manual-commit controls"))))
-    nil)
-   ((plist-member params :manual-commit)
-    (plist-get params :manual-commit))
-   (t
-    (and (eq driver 'oracle)
-         clutch-jdbc-oracle-manual-commit))))
+  "Return the requested manual-commit setting for DRIVER and PARAMS."
+  (if (plist-member params :manual-commit)
+      (plist-get params :manual-commit)
+    (and (eq driver 'oracle) clutch-jdbc-oracle-manual-commit)))
 
 (defun clutch-jdbc--apply-timeout-defaults (params)
   "Return a copy of PARAMS with absent timeout keys set to their global defaults."
@@ -1033,6 +1012,11 @@ Returns a `clutch-jdbc-conn'."
     (let ((url (plist-get params :url)))
       (unless (and (stringp url) (string-prefix-p "jdbc:cassandra://" url))
         (user-error "Cassandra requires a :url starting with jdbc:cassandra://"))))
+  (when (and (plist-get params :manual-commit)
+             (not (clutch-jdbc--manual-commit-capable-p driver params)))
+    (signal 'clutch-db-error
+            (list (format "%s JDBC does not support Clutch manual-commit controls"
+                          (if (eq driver 'cassandra) "Cassandra" "MongoDB")))))
   (clutch-jdbc--setup-prerequisites driver)
   (clutch-jdbc--ensure-agent)
   (let* ((normalized-params (clutch-jdbc--apply-timeout-defaults params))
@@ -1230,15 +1214,14 @@ as is, or 0, meaning none, when CONN has no positive limit."
 
 (defun clutch-jdbc--limit-offset-conn-p (conn)
   "Return non-nil when JDBC CONN should use LIMIT/OFFSET pagination."
-  (let ((driver (clutch-jdbc--conn-driver conn)))
-    (or (memq driver '(redshift clickhouse))
-        (clutch-jdbc--mongodb-conn-p conn)
-        (clutch-jdbc--duckdb-conn-p conn)
-        (clutch-jdbc--mysql-family-conn-p conn)
-        (clutch-jdbc--url-prefix-p conn "jdbc:redshift:")
-        (clutch-jdbc--url-prefix-p conn "jdbc:clickhouse:")
-        (clutch-jdbc--url-prefix-p conn "jdbc:sqlite:")
-        (clutch-jdbc--url-prefix-p conn "jdbc:postgresql:"))))
+  (or (memq (clutch-jdbc--conn-driver conn) '(redshift clickhouse))
+      (clutch-jdbc--mongodb-conn-p conn)
+      (clutch-jdbc--duckdb-conn-p conn)
+      (clutch-jdbc--mysql-family-conn-p conn)
+      (clutch-jdbc--url-prefix-p conn "jdbc:redshift:")
+      (clutch-jdbc--url-prefix-p conn "jdbc:clickhouse:")
+      (clutch-jdbc--url-prefix-p conn "jdbc:sqlite:")
+      (clutch-jdbc--url-prefix-p conn "jdbc:postgresql:")))
 
 (defun clutch-jdbc--clickhouse-conn-p (conn)
   "Return non-nil when CONN is a ClickHouse JDBC connection."
@@ -2739,6 +2722,10 @@ SCHEMA and CATALOG qualify the table."
    (clutch-db--metadata-outcome callback errback) nil)
   t)
 
+(defun clutch-jdbc--metadata-names (result key)
+  "Return the names of the metadata entries under KEY in RESULT."
+  (mapcar (lambda (entry) (plist-get entry :name)) (plist-get result key)))
+
 (cl-defmethod clutch-db-list-columns-async ((conn clutch-jdbc-conn) table callback
                                             &optional errback schema catalog)
   "Fetch JDBC column names for TABLE on CONN asynchronously."
@@ -2748,8 +2735,7 @@ SCHEMA and CATALOG qualify the table."
    (lambda (result)
      (when callback
        (funcall callback
-                (mapcar (lambda (col) (plist-get col :name))
-                        (plist-get result :columns)))))
+                (clutch-jdbc--metadata-names result :columns))))
    errback
    nil
    conn)
@@ -2787,11 +2773,10 @@ schemas reports an empty one, which is left out."
 
 (cl-defmethod clutch-db-list-columns ((conn clutch-jdbc-conn) table)
   "Return column names for TABLE on JDBC CONN using DatabaseMetaData."
-  (let* ((result  (clutch-jdbc--rpc
-                   conn "get-columns"
-                   (clutch-jdbc--table-metadata-params conn table nil nil t))))
-    (mapcar (lambda (col) (plist-get col :name))
-            (plist-get result :columns))))
+  (clutch-jdbc--metadata-names
+   (clutch-jdbc--rpc conn "get-columns"
+                    (clutch-jdbc--table-metadata-params conn table nil nil t))
+   :columns))
 
 (defun clutch-jdbc--complete-prefix (conn table prefix &optional callback errback)
   "Find Oracle tables or TABLE columns matching PREFIX on CONN.
@@ -2803,8 +2788,7 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
                           (cons (cons 'conn-id (clutch-jdbc-conn-conn-id conn))
                                 (clutch-jdbc--metadata-scope-params conn))))))
       (cl-flet ((names (result)
-                  (mapcar (lambda (entry) (plist-get entry :name))
-                          (plist-get result (if table :columns :tables)))))
+                  (clutch-jdbc--metadata-names result (if table :columns :tables))))
         (if callback
             (clutch-jdbc--rpc-async
              op params (lambda (result) (funcall callback (names result)))

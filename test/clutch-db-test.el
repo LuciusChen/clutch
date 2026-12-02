@@ -4134,8 +4134,7 @@ connection's own schema.  A driver without schemas reports an empty one."
 (ert-deftest clutch-db-test-jdbc-er-metadata-keeps-scope-and-cancellation ()
   "ER metadata preserves key groups and never cancels the primary SQL lane."
   (let ((conn (make-clutch-jdbc-conn :conn-id 5 :busy t
-                                     :params '(:driver sqlserver :schema "dbo")))
-        (clutch-jdbc-agent-version "0.2.28"))
+                                     :params '(:driver sqlserver :schema "dbo"))))
     (dolist (cancel '(nil t))
       (let ((continue t) calls pending metadata failure)
         (cl-letf (((symbol-function 'clutch-jdbc--rpc-async)
