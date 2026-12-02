@@ -390,7 +390,7 @@ none when point is outside every SELECT."
                              (plist-get entry :query-scopes)))))
 
 (defconst clutch--sql-source-alias-regexp
-  (concat "[ \t\n\r]+\\(?:as[ \t\n\r]+\\)?"
+  (concat "\\(?:as[ \t\n\r]+\\)?"
           "\\(\"\\(?:[^\"]\\|\"\"\\)+\"\\|`\\(?:[^`]\\|``\\)+`\\|[[:alnum:]_$#]+\\)")
   "Regexp for what may be the alias after a FROM source, as group 1.
 See `clutch--sql-source-alias-p' for whether it is one.")
@@ -412,14 +412,17 @@ and for insertion."
 (defun clutch--sql-source-alias-at (text masked pos end)
   "Read the explicit alias following POS before END in MASKED.
 Return (NAME . NEXT); NAME carries its original token and offset in TEXT."
-  (when (and (< pos end) (memq (aref masked pos) '(?\s ?\t ?\n ?\r))
-             (eq pos (string-match clutch--sql-source-alias-regexp masked pos))
-             (< (match-beginning 1) end))
-    (let ((token (match-string 1 text)) (beg (match-beginning 1)) (next (match-end 0)))
-      (when (clutch--sql-source-alias-p token)
-        (let ((name (clutch--sql-alias-name token)))
-          (put-text-property 0 (length name) 'clutch--sql-position beg name)
-          (cons name next))))))
+  (when-let* ((start (clutch-db-sql--skip-space masked pos end))
+              ((< pos start end))
+              ((eq start (string-match clutch--sql-source-alias-regexp masked start)))
+              (beg (match-beginning 1))
+              ((< beg end))
+              (next (match-end 0))
+              (token (match-string 1 text))
+              ((clutch--sql-source-alias-p token)))
+    (let ((name (clutch--sql-alias-name token)))
+      (put-text-property 0 (length name) 'clutch--sql-position beg name)
+      (cons name next))))
 
 (defun clutch--sql-alias-token (name)
   "Return NAME as the statement wrote it.
