@@ -295,8 +295,8 @@ Start one asynchronous fetch on a cache miss."
   (let ((cols (and schema (gethash table schema 'missing))))
     (unless (eq cols 'missing) cols)))
 
-(defun clutch--set-schema-status (conn state &optional table-count error-message)
-  "Record schema STATE for CONN and refresh connected UI.
+(defun clutch--set-schema-status (conn state &optional table-count error-message quiet)
+  "Record schema STATE for CONN and refresh connected UI unless QUIET.
 TABLE-COUNT is the number of known tables when STATE is \\='ready.
 ERROR-MESSAGE is stored when STATE is \\='failed."
   (when conn
@@ -305,16 +305,18 @@ ERROR-MESSAGE is stored when STATE is \\='failed."
                    :tables table-count
                    :error error-message)
              clutch--schema-status-cache)
-    (clutch--notify-metadata-state-changed conn)))
+    (unless quiet
+      (clutch--notify-metadata-state-changed conn))))
 
-(defun clutch--begin-schema-refresh (conn)
-  "Mark CONN as refreshing and return a unique ticket for its table list."
+(defun clutch--begin-schema-refresh (conn &optional quiet)
+  "Mark CONN as refreshing and return a unique ticket for its table list.
+When QUIET is non-nil, defer notifying UI until the caller confirms start."
   (let* ((replacing (or (clutch--schema-status-entry conn)
                         (cl-some (lambda (cache) (gethash conn (symbol-value cache)))
                                  clutch--schema-dependent-cache-symbols)))
          (ticket (list (if replacing 'refresh 'initial))))
     (puthash conn ticket clutch--schema-refresh-tickets)
-    (clutch--set-schema-status conn 'refreshing)
+    (clutch--set-schema-status conn 'refreshing nil nil quiet)
     ticket))
 
 (defun clutch--schema-refresh-ticket-latest-p (conn ticket)
@@ -512,32 +514,46 @@ After DDL, KEEP-TABLE-NAMES retains the last listing until it is refreshed."
   "Refresh schema cache for CONN asynchronously when supported.
 Return non-nil when an asynchronous refresh was started.
 IDLE-DELAY, when non-nil, is passed to idle metadata backends."
-  (let ((ticket (clutch--begin-schema-refresh conn)))
-    (let ((started
-           (clutch-db-refresh-schema-async
-            conn
-            (lambda (table-names)
-              (if (clutch--schema-refresh-ticket-current-p conn ticket)
-                  (progn
-                    (clutch--metadata-debug-event
-                     conn "schema-refresh" "success"
-                     (format "Loaded %d tables" (length table-names)))
-                    (clutch--install-schema-cache conn table-names ticket))
-                (clutch--metadata-debug-event
-                 conn "schema-refresh" "stale-drop"
-                 "Ignored stale schema refresh result")))
-            (lambda (message)
-              (if (clutch--schema-refresh-ticket-latest-p conn ticket)
-                  (clutch--remember-schema-refresh-error conn message)
-                (clutch--metadata-debug-event
-                 conn "schema-refresh" "stale-drop"
-                 "Ignored stale schema refresh error")))
-            idle-delay)))
-      (when started
-        (clutch--metadata-debug-event
-         conn "schema-refresh" "submit"
-         "Queued background schema refresh"))
-      started)))
+  (let* ((prev-status (gethash conn clutch--schema-status-cache 'missing))
+         (prev-ticket (gethash conn clutch--schema-refresh-tickets 'missing))
+         (ticket (clutch--begin-schema-refresh conn t))
+         (started
+          (clutch-db-refresh-schema-async
+           conn
+           (lambda (table-names)
+             (if (clutch--schema-refresh-ticket-current-p conn ticket)
+                 (progn
+                   (clutch--metadata-debug-event
+                    conn "schema-refresh" "success"
+                    (format "Loaded %d tables" (length table-names)))
+                   (clutch--install-schema-cache conn table-names ticket))
+               (clutch--metadata-debug-event
+                conn "schema-refresh" "stale-drop"
+                "Ignored stale schema refresh result")))
+           (lambda (message)
+             (if (clutch--schema-refresh-ticket-latest-p conn ticket)
+                 (clutch--remember-schema-refresh-error conn message)
+               (clutch--metadata-debug-event
+                conn "schema-refresh" "stale-drop"
+                "Ignored stale schema refresh error")))
+           idle-delay)))
+    (if started
+        (progn
+          (when (eq (plist-get (clutch--schema-status-entry conn) :state) 'refreshing)
+            (clutch--notify-metadata-state-changed conn))
+          (clutch--metadata-debug-event
+           conn "schema-refresh" "submit"
+           "Queued background schema refresh"))
+      ;; Backend declined async refresh: restore prior status/ticket so any
+      ;; synchronous fallback sees the true initial/refresh state.
+      (when (eq (gethash conn clutch--schema-refresh-tickets) ticket)
+        (if (eq prev-ticket 'missing)
+            (remhash conn clutch--schema-refresh-tickets)
+          (puthash conn prev-ticket clutch--schema-refresh-tickets))
+        (if (eq prev-status 'missing)
+            (remhash conn clutch--schema-status-cache)
+          (puthash conn prev-status clutch--schema-status-cache))))
+    started))
 
 (defun clutch--refresh-schema-cache (conn)
   "Refresh schema cache for CONN.
@@ -653,7 +669,7 @@ With ASYNC-ONLY, skip backends that decline background loading."
                 :state)))
     (unless (or (eq columns 'missing)
                 columns
-                (memq state '(queued loading ready failed)))
+                (memq state '(loading ready failed)))
       (let ((started
              (clutch--start-table-metadata-request
               conn table table :columns-status "list-columns"
@@ -830,7 +846,7 @@ Returns a string or nil."
                  :state)))
     (unless (or (not table)
                 (clutch--table-comment-cached-p conn table schema)
-                (memq state '(queued loading failed)))
+                (memq state '(loading failed)))
       (let ((started
              (clutch--start-table-metadata-request
               conn key table :comment-status "table-comment"
@@ -887,7 +903,7 @@ Reuse a background lookup's result or error until metadata is refreshed."
                 :state)))
     (unless (or (not table)
                 (clutch--foreign-keys-cached-p conn table)
-                (memq state '(queued loading failed)))
+                (memq state '(loading failed)))
       (let ((started
              (clutch--start-table-metadata-request
               conn table table :foreign-keys-status "foreign-keys"

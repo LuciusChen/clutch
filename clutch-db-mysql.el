@@ -439,6 +439,20 @@ BACKGROUND requests also defer while foreground work owns the connection."
                          (funcall callback (and result (mysql-result-rows result)) error)))
     t))
 
+(defun clutch-db-mysql--metadata-async
+    (conn sqls transform callback errback &optional outcome)
+  "Run metadata SQLS asynchronously on MySQL CONN when supported.
+TRANSFORM maps the list of raw row lists to the result value delivered to
+CALLBACK or ERRBACK.  Optional OUTCOME overrides the default metadata outcome
+handler.  Return non-nil when queued."
+  (when (fboundp 'mysql-query-async)
+    (clutch-db--metadata-request-series
+     (lambda (sql reply) (clutch-db-mysql--send-metadata conn sql reply t))
+     sqls transform
+     (or outcome (clutch-db--metadata-outcome callback errback))
+     (lambda () (clutch-db-live-p conn)))
+    t))
+
 (defun clutch-db-mysql--referencing-keys-async (conn table schema callback continue)
   "Read incoming keys of TABLE in SCHEMA on CONN, observing CONTINUE."
   (let ((send (lambda (sql outcome) (clutch-db-mysql--send-metadata conn sql outcome)))
@@ -869,16 +883,15 @@ Deliver the names to CALLBACK and failures to ERRBACK."
     (if idle-delay
         (run-with-idle-timer idle-delay nil
                             (lambda () (clutch-db-refresh-schema-async conn callback errback)))
-      (clutch-db--metadata-request-series
-       (lambda (sql outcome) (clutch-db-mysql--send-metadata conn sql outcome t))
-       '("SHOW TABLES")
+      (clutch-db-mysql--metadata-async
+       conn '("SHOW TABLES")
        (lambda (results) (mapcar #'car (car results)))
+       callback errback
        (lambda (rows error)
          ;; SHOW TABLES without a current database means an empty schema.
          (if (and error (string-prefix-p "[1046]" (clutch-db--error-message error)))
              (funcall callback nil)
-           (funcall (clutch-db--metadata-outcome callback errback) rows error)))
-       (lambda () (clutch-db-live-p conn))))
+           (funcall (clutch-db--metadata-outcome callback errback) rows error)))))
     t))
 
 (cl-defmethod clutch-db-list-tables ((conn mysql-conn))
@@ -897,26 +910,18 @@ missed a USE or a DROP that changed the database."
 (cl-defmethod clutch-db-list-columns-async
     ((conn mysql-conn) table callback &optional errback schema _catalog)
   "Read TABLE's column names in SCHEMA on MySQL CONN asynchronously."
-  (when (fboundp 'mysql-query-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-mysql--send-metadata conn sql outcome t))
-     (list (clutch-db-mysql--column-names-sql table schema))
-     (lambda (results) (mapcar #'car (car results)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-mysql--metadata-async
+   conn (list (clutch-db-mysql--column-names-sql table schema))
+   (lambda (results) (mapcar #'car (car results)))
+   callback errback))
 
 (cl-defmethod clutch-db-schema-tables-async
     ((conn mysql-conn) schema callback &optional errback)
   "Fetch MySQL table and view names in SCHEMA on CONN asynchronously."
-  (when (fboundp 'mysql-query-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-mysql--send-metadata conn sql outcome t))
-     (list (format "SHOW TABLES FROM %s" (mysql-escape-identifier schema)))
-     (lambda (results) (mapcar #'car (car results)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-mysql--metadata-async
+   conn (list (format "SHOW TABLES FROM %s" (mysql-escape-identifier schema)))
+   (lambda (results) (mapcar #'car (car results)))
+   callback errback))
 
 (cl-defmethod clutch-db-list-schemas ((conn mysql-conn))
   "Return visible MySQL schema/database names for CONN."
@@ -937,6 +942,7 @@ missed a USE or a DROP that changed the database."
        ;; A late OK confirms USE; read back the name for mysql.el's cache.
        (let* ((inhibit-quit t)
               (database (and (clutch-db-mysql--drain-interrupted-response conn t)
+                             (fboundp 'mysql-refresh-current-database)
                              (condition-case nil (mysql-refresh-current-database conn)
                                (mysql-error nil)))))
          (or database
@@ -1003,19 +1009,12 @@ FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND "
 (cl-defmethod clutch-db-list-objects-async
     ((conn mysql-conn) category callback &optional errback)
   "Fetch object CATEGORY on MySQL CONN without blocking for network replies."
-  (when (fboundp 'mysql-query-async)
-    (clutch-db--translate-library-error mysql-error
-      (if-let* ((sql (clutch-db-mysql--object-sql category)))
-          (let ((schema (clutch-db-database conn)))
-            (clutch-db-mysql--send-metadata
-             conn sql
-             (lambda (rows error)
-               (if error
-                   (when errback (funcall errback (clutch-db--error-message error)))
-                 (funcall callback (clutch-db-mysql--object-rows schema category rows))))
-             t))
-        (funcall callback nil)
-        t))))
+  (let ((schema (clutch-db-database conn)))
+    (clutch-db-mysql--metadata-async
+     conn (when-let* ((sql (clutch-db-mysql--object-sql category))) (list sql))
+     (lambda (results)
+       (when results (clutch-db-mysql--object-rows schema category (car results))))
+     callback errback)))
 
 (cl-defmethod clutch-db-object-details ((conn mysql-conn) entry)
   "Return detail plists for MySQL object ENTRY on CONN."
@@ -1124,16 +1123,12 @@ ORDER BY ORDINAL_POSITION"
 (cl-defmethod clutch-db-table-comment-async
     ((conn mysql-conn) table callback &optional errback)
   "Read TABLE's comment on MySQL CONN without blocking."
-  (when (fboundp 'mysql-query-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-mysql--send-metadata conn sql outcome t))
-     (list (clutch-db-mysql--table-comment-sql table))
-     (lambda (results)
-       (let ((comment (caar (car results))))
-         (unless (string-empty-p (or comment "")) comment)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-mysql--metadata-async
+   conn (list (clutch-db-mysql--table-comment-sql table))
+   (lambda (results)
+     (let ((comment (caar (car results))))
+       (unless (string-empty-p (or comment "")) comment)))
+   callback errback))
 
 (cl-defmethod clutch-db-primary-key-columns ((conn mysql-conn) table
                                              &optional schema _catalog)
@@ -1249,14 +1244,10 @@ or costs, so neither hierarchy nor costs are inferred."
 (cl-defmethod clutch-db-foreign-keys-async
     ((conn mysql-conn) table callback &optional errback schema _catalog)
   "Read TABLE's outgoing keys in SCHEMA on MySQL CONN asynchronously."
-  (when (fboundp 'mysql-query-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-mysql--send-metadata conn sql outcome t))
-     (list (clutch-db-mysql--foreign-key-sql table schema))
-     (lambda (results) (clutch-db-mysql--foreign-key-values (car results)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-mysql--metadata-async
+   conn (list (clutch-db-mysql--foreign-key-sql table schema))
+   (lambda (results) (clutch-db-mysql--foreign-key-values (car results)))
+   callback errback))
 
 (cl-defmethod clutch-db-column-details-async
     ((conn mysql-conn) table callback &optional errback schema _catalog)

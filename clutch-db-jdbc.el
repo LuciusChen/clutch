@@ -1260,22 +1260,6 @@ as is, or 0, meaning none, when CONN has no positive limit."
   (not (or (clutch-jdbc--oracle-conn-p conn)
            (clutch-jdbc--clickhouse-conn-p conn))))
 
-(defun clutch-jdbc--metadata-conn-for-scope (conn schema &optional catalog)
-  "Return a JDBC metadata view of CONN scoped to SCHEMA and CATALOG."
-  (if (and (or (not schema)
-               (equal schema (clutch-jdbc--conn-schema conn)))
-           (or (not catalog)
-               (equal catalog (clutch-jdbc--conn-catalog conn))))
-      conn
-    (let ((metadata-conn (copy-clutch-jdbc-conn conn)))
-      (let ((params (copy-sequence (clutch-jdbc-conn-params conn))))
-        (when schema
-          (setq params (plist-put params :schema schema)))
-        (when catalog
-          (setq params (plist-put params :catalog catalog)))
-        (setf (clutch-jdbc-conn-params metadata-conn) params))
-      metadata-conn)))
-
 (defun clutch-jdbc--table-entry-names (entries)
   "Return table names from ENTRIES visible as table-like objects."
   (mapcar (lambda (entry) (plist-get entry :name))
@@ -2266,14 +2250,15 @@ ClickHouse maps its current database to JDBC catalog, not schema."
       (when (clutch-jdbc--clickhouse-conn-p conn)
         (or (clutch-db-database conn) "default"))))
 
-(defun clutch-jdbc--metadata-scope-params (conn)
+(defun clutch-jdbc--metadata-scope-params (conn &optional schema catalog)
   "Return optional JDBC metadata scope params for CONN.
+SCHEMA and CATALOG, when non-nil, override CONN's default scope.
 ClickHouse's driver drops rows when a catalog is supplied.
 Cassandra filters by keyspace, which its driver reports as a schema."
   (let ((catalog (unless (or (clutch-jdbc--clickhouse-conn-p conn)
                              (clutch-jdbc--cassandra-conn-p conn))
-                   (clutch-jdbc--conn-catalog conn)))
-        (schema (clutch-jdbc--conn-schema conn)))
+                   (or catalog (clutch-jdbc--conn-catalog conn))))
+        (schema (or schema (clutch-jdbc--conn-schema conn))))
     (append (when catalog `((catalog . ,catalog)))
             (when schema `((schema . ,schema))))))
 
@@ -2283,8 +2268,7 @@ Cassandra filters by keyspace, which its driver reports as a schema."
 SCHEMA and CATALOG, when non-nil, qualify TABLE in place of CONN's scope.
 LITERAL-PATTERNS escapes table and schema names for get-columns, which
 interprets them as LIKE patterns instead of exact names."
-  (let ((scope (clutch-jdbc--metadata-scope-params
-                (clutch-jdbc--metadata-conn-for-scope conn schema catalog))))
+  (let ((scope (clutch-jdbc--metadata-scope-params conn schema catalog)))
     (when literal-patterns
       (setq table (clutch-jdbc--literal-metadata-pattern conn table))
       (when-let* ((entry (assq 'schema scope)))
@@ -2426,12 +2410,12 @@ JDBC drivers use backslash-escaped LIKE patterns."
                                       (string-replace "\\" "\\\\" name)))
     name))
 
-(defun clutch-jdbc--table-rows-async (conn scope callback errback)
-  "Read table rows on CONN using SCOPE, delivering CALLBACK or ERRBACK."
+(defun clutch-jdbc--table-rows-async (conn callback errback &optional schema catalog)
+  "Read table rows on CONN in optional SCHEMA/CATALOG for CALLBACK or ERRBACK."
   (clutch-jdbc--rpc-async
    "get-tables"
    `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
-     ,@(clutch-jdbc--metadata-scope-params scope))
+     ,@(clutch-jdbc--metadata-scope-params conn schema catalog))
    (lambda (first)
      (clutch-jdbc--collect-cursor-async
       conn first
@@ -2445,10 +2429,8 @@ JDBC drivers use backslash-escaped LIKE patterns."
     ((conn clutch-jdbc-conn) schema callback &optional errback)
   "Fetch JDBC table names in SCHEMA on CONN asynchronously."
   (clutch-jdbc--table-rows-async
-   conn (clutch-jdbc--metadata-conn-for-scope
-         conn (clutch-jdbc--literal-metadata-pattern conn schema))
-   (lambda (rows) (funcall callback (mapcar #'car rows)))
-   errback)
+   conn (lambda (rows) (funcall callback (mapcar #'car rows)))
+   errback (clutch-jdbc--literal-metadata-pattern conn schema))
   t)
 
 (cl-defmethod clutch-db-list-schemas ((conn clutch-jdbc-conn))
@@ -2545,7 +2527,7 @@ DuckDB resolves one through its catalog, current schema and search path."
    ((clutch-jdbc--oracle-conn-p conn)
     (clutch-jdbc--use-oracle-schema conn schema))
    (t
-    (user-error "Schema switching is currently supported only for Oracle JDBC"))))
+    (user-error "Schema switching is currently supported only for Oracle and DuckDB JDBC"))))
 
 (defun clutch-jdbc--oracle-read-schema (text)
   "Return the Oracle schema named by TEXT, read as an Oracle identifier.
@@ -2696,7 +2678,7 @@ positive, wait for that many seconds of Emacs idle time before starting."
       ((start ()
          (if (clutch-db-live-p conn)
              (clutch-jdbc--table-rows-async
-              conn conn
+              conn
               (lambda (rows)
                 (when callback
                   (funcall callback
@@ -2837,8 +2819,8 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
   "Return table names matching PREFIX on CONN."
   (clutch-jdbc--complete-prefix conn nil prefix))
 
-(cl-defmethod clutch-db-search-table-entries ((conn clutch-jdbc-conn) prefix)
-  "Return table entry plists matching PREFIX for JDBC CONN."
+(defun clutch-jdbc--search-table-entries (conn prefix &optional schema catalog)
+  "Return table entry plists matching PREFIX on JDBC CONN in SCHEMA/CATALOG."
   (if (clutch-jdbc--clickhouse-conn-p conn)
       (seq-filter
        (lambda (entry)
@@ -2850,8 +2832,12 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
                     conn "search-tables"
                     `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
                       (prefix  . ,prefix)
-                      ,@(clutch-jdbc--metadata-scope-params conn)))))
+                      ,@(clutch-jdbc--metadata-scope-params conn schema catalog)))))
       (plist-get result :tables))))
+
+(cl-defmethod clutch-db-search-table-entries ((conn clutch-jdbc-conn) prefix)
+  "Return table entry plists matching PREFIX for JDBC CONN."
+  (clutch-jdbc--search-table-entries conn prefix))
 
 (cl-defmethod clutch-db-table-comment-async ((conn clutch-jdbc-conn) table callback
                                              &optional errback)
@@ -2920,8 +2906,7 @@ default scope so cross-schema objects resolve in their owning schema."
          (schema (unless (equal raw-schema "") raw-schema))
          (raw-catalog (plist-get entry :catalog))
          (catalog (unless (equal raw-catalog "") raw-catalog)))
-    (clutch-jdbc--metadata-scope-params
-     (clutch-jdbc--metadata-conn-for-scope conn schema catalog))))
+    (clutch-jdbc--metadata-scope-params conn schema catalog)))
 
 (cl-defmethod clutch-db-object-details ((conn clutch-jdbc-conn) entry)
   "Return detail plists for JDBC object ENTRY on CONN."
@@ -3013,12 +2998,11 @@ default scope so cross-schema objects resolve in their owning schema."
 (cl-defmethod clutch-db-table-comment ((conn clutch-jdbc-conn) table
                                        &optional schema)
   "Return TABLE comment for CONN when metadata has one."
-  (let ((metadata-conn (clutch-jdbc--metadata-conn-for-scope conn schema)))
-    (when (clutch-jdbc--metadata-table-comments-supported-p metadata-conn)
-      (clutch-jdbc--table-comment-from-entries
-       table
-       (clutch-db-search-table-entries metadata-conn table)
-       (clutch-jdbc--conn-schema metadata-conn)))))
+  (when (clutch-jdbc--metadata-table-comments-supported-p conn)
+    (clutch-jdbc--table-comment-from-entries
+     table
+     (clutch-jdbc--search-table-entries conn table schema)
+     (or schema (clutch-jdbc--conn-schema conn)))))
 
 (cl-defmethod clutch-db-primary-key-columns ((conn clutch-jdbc-conn) table
                                              &optional schema catalog)
@@ -3039,21 +3023,26 @@ default scope so cross-schema objects resolve in their owning schema."
     (plist-get column :column))
    (t (format "%s" column))))
 
-(cl-defmethod clutch-db-table-objects ((conn clutch-jdbc-conn) table category)
-  "Return CATEGORY entries for TABLE on JDBC CONN.
-The agent filters the indexes and triggers operations by table, so this
-never enumerates the schema the way `clutch-db-list-objects' does."
+(defun clutch-jdbc--table-objects (conn table category &optional schema catalog)
+  "Return CATEGORY entries for TABLE in SCHEMA/CATALOG on JDBC CONN."
   (when-let* ((spec (clutch-jdbc--object-category-spec category)))
     (let ((result (clutch-jdbc--rpc
                    conn (plist-get spec :op)
                    `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
                      (table   . ,table)
-                     ,@(clutch-jdbc--metadata-scope-params conn)))))
+                     ,@(clutch-jdbc--metadata-scope-params conn schema catalog)))))
       (mapcar #'clutch-jdbc--normalize-object-entry
               (plist-get result (plist-get spec :key))))))
 
-(defun clutch-jdbc--unique-not-null-identities (conn table)
+(cl-defmethod clutch-db-table-objects ((conn clutch-jdbc-conn) table category)
+  "Return CATEGORY entries for TABLE on JDBC CONN.
+The agent filters the indexes and triggers operations by table, so this
+never enumerates the schema the way `clutch-db-list-objects' does."
+  (clutch-jdbc--table-objects conn table category))
+
+(defun clutch-jdbc--unique-not-null-identities (conn table &optional schema catalog)
   "Return unique-not-null row identity candidates for TABLE on CONN.
+Optional SCHEMA and CATALOG override CONN's default metadata scope.
 Column details are only needed to check a unique index's columns for NOT
 NULL, and they are the most expensive request in this chain, so a table
 without a unique index never asks for them."
@@ -3062,16 +3051,24 @@ without a unique index never asks for them."
                    (and (plist-get index :unique)
                         (string= (or (plist-get index :target-table) table)
                                  table)))
-                 (clutch-db-table-objects conn table 'indexes)))
+                 (clutch-jdbc--table-objects conn table 'indexes schema catalog)))
         (not-null (make-hash-table :test 'equal)))
-    (dolist (detail (and unique (clutch-db-column-details conn table)))
+    (dolist (detail (and unique
+                         (apply #'clutch-db-column-details conn table
+                                (clutch-db--namespace-arguments schema catalog))))
       (puthash (plist-get detail :name)
                (not (plist-get detail :nullable))
                not-null))
     (cl-loop for index in unique
+             for scoped-index = (let ((entry (copy-sequence index)))
+                                  (when (and schema (not (plist-get entry :schema)))
+                                    (setq entry (plist-put entry :schema schema)))
+                                  (when (and catalog (not (plist-get entry :catalog)))
+                                    (setq entry (plist-put entry :catalog catalog)))
+                                  entry)
              for cols = (mapcar
                          #'clutch-jdbc--index-column-name
-                         (clutch-db-object-details conn index))
+                         (clutch-db-object-details conn scoped-index))
              when (and cols
                        (cl-every (lambda (col)
                                    (gethash col not-null))
@@ -3088,15 +3085,16 @@ without a unique index never asks for them."
           :select-expressions '("ROWID")
           :where-sql "ROWID = ?")))
 
-(defun clutch-jdbc--oracle-base-table-p (conn table)
-  "Return non-nil when TABLE is a base table in CONN's Oracle schema."
-  (let* ((schema (clutch-jdbc--conn-schema conn))
+(defun clutch-jdbc--oracle-base-table-p (conn table &optional schema catalog)
+  "Return non-nil when TABLE is a base table in SCHEMA/CATALOG on Oracle CONN."
+  (let* ((schema (or schema (clutch-jdbc--conn-schema conn)))
          ;; Key metadata folds Oracle names. Verify the returned spelling, also
          ;; with older agents that only use the prefix and return other objects.
          (entries (plist-get (clutch-jdbc--rpc
                               conn "search-tables"
                               (cons (cons 'prefix table)
-                                    (clutch-jdbc--table-metadata-params conn (upcase table))))
+                                    (clutch-jdbc--table-metadata-params
+                                     conn (upcase table) schema catalog)))
                              :tables)))
     (cl-loop for entry in entries
              thereis (and (equal table (plist-get entry :name))
@@ -3107,14 +3105,12 @@ without a unique index never asks for them."
 (cl-defmethod clutch-db-row-identity-candidates ((conn clutch-jdbc-conn) table
                                                  &optional schema catalog)
   "Return row identity candidates for TABLE on JDBC CONN."
-  (let ((metadata-conn
-         (clutch-jdbc--metadata-conn-for-scope conn schema catalog)))
-    (when (or (not (clutch-jdbc--oracle-conn-p metadata-conn))
-              (clutch-jdbc--oracle-base-table-p metadata-conn table))
-      (or (cl-call-next-method metadata-conn table schema catalog)
-          (clutch-jdbc--unique-not-null-identities metadata-conn table)
-          (when-let* ((rowid (clutch-jdbc--rowid-identity
-                              metadata-conn table)))
+  (let ((scope (clutch-db--namespace-arguments schema catalog)))
+    (when (or (not (clutch-jdbc--oracle-conn-p conn))
+              (apply #'clutch-jdbc--oracle-base-table-p conn table scope))
+      (or (cl-call-next-method)
+          (apply #'clutch-jdbc--unique-not-null-identities conn table scope)
+          (when-let* ((rowid (clutch-jdbc--rowid-identity conn table)))
             (list rowid))))))
 
 (defun clutch-jdbc--plan-dialect (conn)
@@ -3154,11 +3150,6 @@ Only PostgreSQL and MySQL URLs have plans."
              (clutch-jdbc--rpc conn (car request) (cdr request)))
            (clutch-jdbc--column-detail-requests conn table schema catalog))))
 
-(defun clutch-jdbc--require-er-metadata ()
-  "Require the agent version that reports ordered incoming key columns."
-  (when (version< clutch-jdbc-agent-version "0.2.28")
-    (user-error "JDBC ER metadata requires clutch-jdbc-agent 0.2.28 or later")))
-
 (defun clutch-jdbc--referencing-keys-from-result (result)
   "Decode ordered incoming JDBC keys from RESULT."
   (mapcar (lambda (key)
@@ -3176,7 +3167,6 @@ Only PostgreSQL and MySQL URLs have plans."
 (cl-defmethod clutch-db-referencing-keys ((conn clutch-jdbc-conn) table
                                           &optional schema catalog)
   "Read incoming keys of TABLE on JDBC CONN."
-  (clutch-jdbc--require-er-metadata)
   (unless (clutch-jdbc--cassandra-conn-p conn)
     (clutch-jdbc--referencing-keys-from-result
      (clutch-jdbc--rpc conn "get-referencing-keys"
@@ -3185,7 +3175,6 @@ Only PostgreSQL and MySQL URLs have plans."
 (cl-defmethod clutch-db-referencing-keys-async
   ((conn clutch-jdbc-conn) table callback &optional errback schema catalog continue)
   "Read incoming keys of TABLE on JDBC CONN without blocking."
-  (clutch-jdbc--require-er-metadata)
   (clutch-db--metadata-request-series
    (lambda (request outcome) (clutch-jdbc--send-metadata conn request outcome))
    (unless (clutch-jdbc--cassandra-conn-p conn)
@@ -3198,7 +3187,6 @@ Only PostgreSQL and MySQL URLs have plans."
 (cl-defmethod clutch-db-table-relations-async
   ((conn clutch-jdbc-conn) table callback &optional errback schema catalog continue)
   "Read TABLE's JDBC relation metadata on CONN without blocking."
-  (clutch-jdbc--require-er-metadata)
   (clutch-db--metadata-request-series
    (lambda (request outcome) (clutch-jdbc--send-metadata conn request outcome))
    (append (clutch-jdbc--column-detail-requests conn table schema catalog)

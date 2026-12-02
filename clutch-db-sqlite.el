@@ -274,17 +274,21 @@ When SCHEMA is nil, resolve the name as SQLite would."
   "Return nil; SQLite does not support table comments."
   nil)
 
+(defun clutch-db-sqlite--primary-key-columns (handle table schema)
+  "Return primary key column names for TABLE in SCHEMA on HANDLE in key order."
+  ;; table_info row: (cid name type notnull dflt_value pk)
+  ;; pk is 1-based position in composite PK; 0 means not in PK.
+  (mapcar #'cadr
+          (sort (cl-remove-if-not
+                 (lambda (row) (> (nth 5 row) 0))
+                 (clutch-db-sqlite--pragma-strict handle "table_info" table schema))
+                (lambda (a b) (< (nth 5 a) (nth 5 b))))))
+
 (cl-defmethod clutch-db-primary-key-columns ((conn clutch-db-sqlite-conn) table
                                              &optional schema _catalog)
   "Return primary key column names for TABLE in SCHEMA on SQLite CONN."
-  ;; table_info row: (cid name type notnull dflt_value pk)
-  ;; pk is 1-based position in composite PK; 0 means not in PK.
-  (let* ((handle (clutch-db-sqlite-conn-handle conn))
-         (rows   (clutch-db-sqlite--pragma-strict
-                  handle "table_info" table schema)))
-    (cl-loop for row in rows
-             when (> (nth 5 row) 0)
-             collect (nth 1 row))))
+  (clutch-db-sqlite--primary-key-columns
+   (clutch-db-sqlite-conn-handle conn) table schema))
 
 (defun clutch-db-sqlite--unique-not-null-identities (conn table schema)
   "Return unique-not-null row identity candidates for TABLE in SCHEMA on CONN."
@@ -353,16 +357,8 @@ the primary-key column at that position."
         (primary-keys nil))
     (cl-flet ((primary-key (ref-table)
                 (or (cdr (assoc ref-table primary-keys))
-                    (let ((columns
-                           ;; table_info row: (cid name type notnull dflt pk)
-                           (mapcar #'cadr
-                                   (sort (cl-remove-if-not
-                                          (lambda (row) (> (nth 5 row) 0))
-                                          (clutch-db-sqlite--pragma-strict
-                                           handle "table_info" ref-table
-                                           schema))
-                                         (lambda (a b)
-                                           (< (nth 5 a) (nth 5 b)))))))
+                    (let ((columns (clutch-db-sqlite--primary-key-columns
+                                    handle ref-table schema)))
                       (push (cons ref-table columns) primary-keys)
                       columns))))
       (mapcar (pcase-lambda (`(,id ,seq ,ref-table ,from ,to . ,_))

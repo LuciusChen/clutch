@@ -1080,6 +1080,20 @@ PARAMS are returned as they are until the path is settled."
   "Return the comment query for TABLE in optional SCHEMA."
   (format "SELECT obj_description(%s, 'pg_class')" (clutch-db-pg--relation table schema)))
 
+(defun clutch-db-pg--metadata-async
+    (conn sqls transform callback errback &optional continue background)
+  "Run metadata SQLS asynchronously on PostgreSQL CONN when supported.
+TRANSFORM maps the list of raw row lists to the result value delivered to
+CALLBACK or ERRBACK.  CONTINUE defaults to a liveness check on CONN and
+BACKGROUND defers while foreground work owns CONN.  Return non-nil when queued."
+  (when (fboundp 'pgsql-exec-async)
+    (clutch-db--metadata-request-series
+     (lambda (sql outcome) (clutch-db-pg--send-metadata conn sql outcome background))
+     sqls transform
+     (clutch-db--metadata-outcome callback errback)
+     (or continue (lambda () (clutch-db-live-p conn))))
+    t))
+
 (cl-defmethod clutch-db-refresh-schema-async
     ((conn clutch-db-pg--connection) callback &optional errback idle-delay)
   "Refresh PostgreSQL CONN's tables asynchronously after optional IDLE-DELAY.
@@ -1088,12 +1102,10 @@ Deliver the names to CALLBACK and failures to ERRBACK."
     (if idle-delay
         (run-with-idle-timer idle-delay nil
                             (lambda () (clutch-db-refresh-schema-async conn callback errback)))
-      (clutch-db--metadata-request-series
-       (lambda (sql outcome) (clutch-db-pg--send-metadata conn sql outcome t))
-       (list clutch-db-pg--table-names-sql)
+      (clutch-db-pg--metadata-async
+       conn (list clutch-db-pg--table-names-sql)
        (lambda (results) (mapcar #'car (car results)))
-       (clutch-db--metadata-outcome callback errback)
-       (lambda () (clutch-db-live-p conn))))
+       callback errback nil t))
     t))
 
 (cl-defmethod clutch-db-list-tables ((conn clutch-db-pg--connection))
@@ -1105,27 +1117,19 @@ Deliver the names to CALLBACK and failures to ERRBACK."
 (cl-defmethod clutch-db-list-columns-async
     ((conn clutch-db-pg--connection) table callback &optional errback schema _catalog)
   "Read TABLE's column names in SCHEMA on PostgreSQL CONN asynchronously."
-  (when (fboundp 'pgsql-exec-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-pg--send-metadata conn sql outcome t))
-     (list (clutch-db-pg--column-names-sql table schema))
-     (lambda (results) (mapcar #'car (car results)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-pg--metadata-async
+   conn (list (clutch-db-pg--column-names-sql table schema))
+   (lambda (results) (mapcar #'car (car results)))
+   callback errback nil t))
 
 (cl-defmethod clutch-db-schema-tables-async
     ((conn clutch-db-pg--connection) schema callback &optional errback)
   "Fetch PostgreSQL table and view names in SCHEMA on CONN asynchronously."
-  (when (fboundp 'pgsql-exec-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-pg--send-metadata conn sql outcome t))
-     (list (format "SELECT table_name FROM information_schema.tables WHERE table_schema = %s ORDER BY table_name"
-                   (pgsql-escape-literal schema)))
-     (lambda (results) (mapcar #'car (car results)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-pg--metadata-async
+   conn (list (format "SELECT table_name FROM information_schema.tables WHERE table_schema = %s ORDER BY table_name"
+                      (pgsql-escape-literal schema)))
+   (lambda (results) (mapcar #'car (car results)))
+   callback errback nil t))
 
 (cl-defmethod clutch-db-list-table-entries
     ((conn clutch-db-pg--connection) &optional all-schemas)
@@ -1245,14 +1249,10 @@ ORDER BY t.event_object_table, t.trigger_name"))))
 (cl-defmethod clutch-db-list-objects-async
     ((conn clutch-db-pg--connection) category callback &optional errback)
   "Read object CATEGORY on PostgreSQL CONN without waiting for network I/O."
-  (when (fboundp 'pgsql-exec-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-pg--send-metadata conn sql outcome t))
-     (when-let* ((sql (clutch-db-pg--object-sql category))) (list sql))
-     (lambda (results) (clutch-db-pg--object-rows category (car results)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-pg--metadata-async
+   conn (when-let* ((sql (clutch-db-pg--object-sql category))) (list sql))
+   (lambda (results) (clutch-db-pg--object-rows category (car results)))
+   callback errback nil t))
 
 (defun clutch-db-pg--entry-schema-sql (entry)
   "Return SQL expression for PostgreSQL object ENTRY's schema."
@@ -1437,16 +1437,12 @@ WHERE schemaname = %s
 (cl-defmethod clutch-db-table-comment-async
     ((conn clutch-db-pg--connection) table callback &optional errback)
   "Read TABLE's comment on PostgreSQL CONN without blocking."
-  (when (fboundp 'pgsql-exec-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-pg--send-metadata conn sql outcome t))
-     (list (clutch-db-pg--table-comment-sql table nil))
-     (lambda (results)
-       (let ((comment (caar (car results))))
-         (unless (string-empty-p (or comment "")) comment)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-pg--metadata-async
+   conn (list (clutch-db-pg--table-comment-sql table nil))
+   (lambda (results)
+     (let ((comment (caar (car results))))
+       (unless (string-empty-p (or comment "")) comment)))
+   callback errback nil t))
 
 (defun clutch-db-pg--primary-key-sql (table schema)
   "Build the metadata query for TABLE in SCHEMA."
@@ -1623,14 +1619,10 @@ BACKGROUND requests also defer while foreground work owns the connection."
 (cl-defmethod clutch-db-foreign-keys-async
     ((conn clutch-db-pg--connection) table callback &optional errback schema _catalog)
   "Read TABLE's outgoing keys in SCHEMA on PostgreSQL CONN asynchronously."
-  (when (fboundp 'pgsql-exec-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-pg--send-metadata conn sql outcome t))
-     (list (clutch-db-pg--foreign-key-sql table schema))
-     (lambda (results) (clutch-db-pg--foreign-key-values (car results)))
-     (clutch-db--metadata-outcome callback errback)
-     (lambda () (clutch-db-live-p conn)))
-    t))
+  (clutch-db-pg--metadata-async
+   conn (list (clutch-db-pg--foreign-key-sql table schema))
+   (lambda (results) (clutch-db-pg--foreign-key-values (car results)))
+   callback errback nil t))
 
 (defun clutch-db-pg--column-metadata-async (conn table schema outcome continue &optional background)
   "Read TABLE columns and key metadata on CONN in SCHEMA asynchronously.
@@ -1664,13 +1656,10 @@ BACKGROUND defers dispatch while foreground work owns the connection."
 (cl-defmethod clutch-db-referencing-keys-async
   ((conn clutch-db-pg--connection) table callback &optional errback schema _catalog continue)
   "Read PostgreSQL TABLE's incoming keys on CONN without blocking."
-  (when (fboundp 'pgsql-exec-async)
-    (clutch-db--metadata-request-series
-     (lambda (sql outcome) (clutch-db-pg--send-metadata conn sql outcome))
-     (list (clutch-db-pg--referencing-key-sql table schema))
-     (lambda (rows) (clutch-db-pg--referencing-key-values (car rows)))
-     (clutch-db--metadata-outcome callback errback) continue)
-    t))
+  (clutch-db-pg--metadata-async
+   conn (list (clutch-db-pg--referencing-key-sql table schema))
+   (lambda (rows) (clutch-db-pg--referencing-key-values (car rows)))
+   callback errback continue))
 
 (cl-defmethod clutch-db-table-relations-async
     ((conn clutch-db-pg--connection) table callback &optional errback schema _catalog continue)

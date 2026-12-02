@@ -213,19 +213,17 @@ LABEL names the backend in error messages, e.g. \"Redis\" or \"MongoDB\"."
 Known aliases are read from `clutch-backend--registry'.  Unknown symbols are
 returned unchanged so the normal backend lookup can report the final error."
   (let ((sym (clutch-db--normalize-symbol-option backend)))
-    (or (and sym
-             (cl-loop for (key . features) in clutch-backend--registry
-                      when (or (eq sym key)
-                               (memq sym (plist-get features :aliases)))
-                      return key))
-        (and sym
-             (progn
-               (require 'clutch-db-jdbc nil t)
-               (cl-loop for (key . features) in clutch-backend--registry
-                        when (or (eq sym key)
-                                 (memq sym (plist-get features :aliases)))
-                        return key)))
-        sym)))
+    (cl-flet ((lookup ()
+                (cl-loop for (key . features) in clutch-backend--registry
+                         when (or (eq sym key)
+                                  (memq sym (plist-get features :aliases)))
+                         return key)))
+      (or (and sym (lookup))
+          (and sym
+               (progn
+                 (require 'clutch-db-jdbc nil t)
+                 (lookup)))
+          sym))))
 
 (defun clutch-db--reject-removed-connect-params (params)
   "Signal for removed connection PARAMS and return PARAMS otherwise."
@@ -2935,10 +2933,11 @@ execution paths.")
 (defun clutch-backend-feature (backend)
   "Return the registered feature plist for BACKEND.
 Load optional registries if needed."
-  (or (alist-get backend clutch-backend--registry)
-      (progn
-        (require 'clutch-db-jdbc nil t)
-        (alist-get backend clutch-backend--registry))))
+  (when backend
+    (or (alist-get backend clutch-backend--registry)
+        (progn
+          (require 'clutch-db-jdbc nil t)
+          (alist-get backend clutch-backend--registry)))))
 
 (defun clutch-backends ()
   "Return registered backend symbols in user-facing order.
@@ -2976,26 +2975,27 @@ Load optional backend registries such as JDBC before returning the list."
   "Return registered feature plist for BACKEND SURFACE, or nil."
   (let* ((backend (clutch-backend-normalize backend))
          (surface (clutch-db--normalize-symbol-option surface))
-         (features (and backend (clutch-backend-feature backend))))
+         (features (clutch-backend-feature backend)))
     (and surface
          (alist-get surface (plist-get features :surfaces)))))
 
 (defun clutch-backend-sql-execution-p (backend params)
   "Return non-nil if BACKEND with PARAMS is configured for SQL execution."
-  (let* ((backend (clutch-backend-normalize backend))
-         (surface-features
-          (clutch-backend-surface-feature backend (plist-get params :surface))))
-    (or (eq (clutch-backend-data-model backend) 'relational)
-        (eq (plist-get surface-features :execution-model) 'sql))))
+  (let ((backend (clutch-backend-normalize backend)))
+    (or (eq (plist-get (clutch-backend-feature backend) :data-model) 'relational)
+        (eq (plist-get (clutch-backend-surface-feature
+                        backend (plist-get params :surface))
+                       :execution-model)
+            'sql))))
 
 (defun clutch-backend-jdbc-transport-p (backend params)
   "Return non-nil when BACKEND with PARAMS connects through JDBC."
-  (let* ((backend (clutch-backend-normalize backend))
-         (features (and backend (clutch-backend-feature backend)))
-         (surface-features
-          (clutch-backend-surface-feature backend (plist-get params :surface))))
-    (or (eq (plist-get features :require) 'clutch-db-jdbc)
-        (eq (plist-get surface-features :transport) 'jdbc))))
+  (let ((backend (clutch-backend-normalize backend)))
+    (or (eq (plist-get (clutch-backend-feature backend) :require) 'clutch-db-jdbc)
+        (eq (plist-get (clutch-backend-surface-feature
+                        backend (plist-get params :surface))
+                       :transport)
+            'jdbc))))
 
 (defun clutch-db-native-document-surface-p (conn params)
   "Return non-nil when CONN and PARAMS describe a native document surface."

@@ -2094,7 +2094,6 @@ Scans buffer once for this column — O(buffer)."
 
 (defun clutch-refine--exit ()
   "Clear refine overlays, disable refine mode, and reset refine state."
-  (clutch-refine--clear-overlays)
   (clutch-refine-mode -1)
   (setq mode-line-format clutch--refine-saved-mode-line
         clutch--refine-rect nil
@@ -2823,8 +2822,7 @@ When QUIET is non-nil, suppress informational fallback messages."
                       (clutch--status-separator)
                       (string-bytes val)))
   ;; Force fontification so XML is highlighted immediately in popup buffers.
-  (font-lock-ensure (point-min) (point-max))
-  (jit-lock-fontify-now (point-min) (point-max)))
+  (font-lock-ensure (point-min) (point-max)))
 
 (defconst clutch--blob-structured-view-max-bytes (* 64 1024)
   "Largest raw BLOB eligible for full JSON or XML formatting.")
@@ -4270,6 +4268,18 @@ as the third argument to the consumer."
         (unless returned
           (cleanup))))))
 
+(defun clutch-result--prompt-export-path (spec &optional delimited)
+  "Prompt for an export file path for SPEC, confirming overwrites.
+When DELIMITED is non-nil, respect `clutch-export-default-file-name'."
+  (let ((path (read-file-name
+               (plist-get spec :file-prompt) clutch-export-default-directory
+               nil nil (or (and delimited clutch-export-default-file-name)
+                           (plist-get spec :default-file)))))
+    (when (and (file-exists-p path)
+               (not (yes-or-no-p (format "Overwrite %s? " path))))
+      (user-error "Export cancelled"))
+    path))
+
 ;;;###autoload (autoload 'clutch-export-query "clutch" nil t)
 (defun clutch-export-query (beg end)
   "Export one SELECT between BEG and END to a CSV or TSV file.
@@ -4307,14 +4317,8 @@ stops it.  Replace the destination only after the whole export succeeds."
                          (symbol-name clutch-export-default-format))))
            (spec (cdr (assq kind clutch--result-export-kinds)))
            (coding (clutch--read-delimited-export-coding-system kind))
-           (path (read-file-name
-                  (plist-get spec :file-prompt) clutch-export-default-directory
-                  nil nil (or clutch-export-default-file-name
-                              (plist-get spec :default-file))))
-           (page-size (clutch-result--export-page-size)))
-      (when (and (file-exists-p path)
-                 (not (yes-or-no-p (format "Overwrite %s? " path))))
-        (user-error "Export cancelled"))
+           (page-size (clutch-result--export-page-size))
+           (path (clutch-result--prompt-export-path spec t)))
       (clutch--forget-problem-record (current-buffer) clutch-connection)
       (clutch-result--write-export-file
        kind spec path
@@ -4370,10 +4374,7 @@ When OMIT-HEADER is non-nil, omit headers from delimited formats."
       ('file
        (let* ((coding (when delimited
                         (clutch--read-delimited-export-coding-system kind)))
-              (path (read-file-name
-                     (plist-get spec :file-prompt) clutch-export-default-directory
-                     nil nil (or (and delimited clutch-export-default-file-name)
-                                 (plist-get spec :default-file)))))
+              (path (clutch-result--prompt-export-path spec delimited)))
          (message "Exporting to %s..." path)
          (clutch-result--write-export-file
           kind spec path
@@ -4391,15 +4392,12 @@ When OMIT-HEADER is non-nil, omit headers from delimited formats."
 When point is at line-end or a border, scan backward to find the row.
 The column is centered in the window unless KEEP-VIEW is non-nil."
   (let ((ridx (or (clutch--row-idx-at-line)
-                   (get-text-property (point) 'clutch-row-idx)
-                   (and (not (bolp))
-                        (get-text-property (1- (point)) 'clutch-row-idx))
-                   (save-excursion
-                     (let ((prev (previous-single-property-change
-                                  (point) 'clutch-row-idx)))
-                       (when prev
-                         (get-text-property (max (1- prev) (point-min))
-                                            'clutch-row-idx)))))))
+                  (save-excursion
+                    (let ((prev (previous-single-property-change
+                                 (point) 'clutch-row-idx)))
+                      (when prev
+                        (get-text-property (max (1- prev) (point-min))
+                                           'clutch-row-idx)))))))
     (if ridx
         (clutch--goto-cell ridx col-idx)
       (goto-char (point-min))
