@@ -1625,6 +1625,10 @@ Deliver CALLBACK with names and ERRBACK with errors."
                   :type "COLLECTION"))
           (clutch-db-list-tables conn)))
 
+(cl-defmethod clutch-db-browseable-object-entries ((conn clutch-mongodb-conn))
+  "Return browseable collection entries for MongoDB CONN in a single listing."
+  (clutch-db-list-table-entries conn))
+
 (cl-defmethod clutch-db-search-table-entries ((conn clutch-mongodb-conn) prefix)
   "Return MongoDB collection entries for CONN matching PREFIX."
   (seq-filter

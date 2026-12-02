@@ -275,7 +275,7 @@ When TRACE-EVENT is non-nil, mark the entry and enforce the trace limit."
            (diag (plist-get problem :diag))
            (debug-payload (plist-get problem :debug))
            (stderr-tail (plist-get problem :stderr-tail))
-           (context (copy-tree (plist-get diag :context)))
+           (context (plist-get diag :context))
            (sql (plist-get context :sql))
            (generated-sql (plist-get context :generated-sql))
            (display-context
@@ -456,6 +456,9 @@ Recognized keys include :buffer, :connection, :op, :phase, :summary, :sql,
            (normalized (clutch--normalize-debug-event event)))
       (cl-remf normalized :buffer)
       (cl-remf normalized :connection)
+      (when (and conn (not (plist-member normalized :backend)))
+        (setq normalized
+              (plist-put normalized :backend (clutch-db-backend-key conn))))
       (clutch--append-debug-event-to-buffer buffer conn normalized)
       normalized)))
 
@@ -518,17 +521,21 @@ EXTRA-CONTEXT is merged into the diagnostic context when non-nil."
 SQL is the generated statement and ERR is the original condition.
 Optional CONTEXT is merged into the stored problem and debug event.
 Return `(MESSAGE . SUMMARY)' for the failure."
-  (let* ((message (clutch--redact-diagnostic-urls (clutch-db--error-message err)))
-         (summary (clutch--humanize-db-error message)))
-    (clutch--remember-buffer-query-error-details
-     buffer connection sql err context)
+  (let* ((problem (or (clutch--remember-buffer-query-error-details
+                       buffer connection sql err context)
+                      (clutch--redact-problem-data
+                       (clutch--make-buffer-query-error-details
+                        connection sql err context))))
+         (message (or (plist-get (plist-get problem :diag) :raw-message)
+                      (clutch--redact-diagnostic-urls (clutch-db--error-message err))))
+         (summary (or (plist-get problem :summary)
+                      (clutch--humanize-db-error message))))
     (when clutch-debug-mode
       (clutch--remember-debug-event
        :buffer buffer
        :connection connection
        :op op
        :phase "error"
-       :backend (clutch-db-backend-key connection)
        :summary summary
        :sql sql
        :context context))

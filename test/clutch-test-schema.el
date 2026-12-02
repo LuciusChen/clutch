@@ -691,6 +691,21 @@ MySQL access errors name the host pattern, as in \\='u\\='@\\='%\\='."
                          "Connection closed"))
           (should (= waits 1)))))))
 
+(ert-deftest clutch-test-async-schema-refresh-decline-preserves-status ()
+  "Declining async schema refresh must leave status, ticket, and UI untouched."
+  (let ((clutch--schema-status-cache (make-hash-table :test 'eq))
+        (clutch--schema-refresh-tickets (make-hash-table :test 'eq))
+        (conn (make-clutch-test-conn))
+        (notifications 0))
+    (cl-letf (((symbol-function 'clutch-db-refresh-schema-async)
+               (lambda (&rest _) nil))
+              ((symbol-function 'clutch--notify-metadata-state-changed)
+               (lambda (&rest _) (cl-incf notifications))))
+      (should-not (clutch--refresh-schema-cache-async conn))
+      (should-not (gethash conn clutch--schema-status-cache))
+      (should-not (gethash conn clutch--schema-refresh-tickets))
+      (should (= notifications 0)))))
+
 (provide 'clutch-test-schema)
 
 ;;; clutch-test-schema.el ends here

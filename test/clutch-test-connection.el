@@ -4281,4 +4281,35 @@ them in place."
                              :exception-class "com.mysql.cj.jdbc.exceptions.MySQLTimeoutException"
                              :raw-message "Statement cancelled due to timeout or client request"))))))))
 
+(ert-deftest clutch-test-remember-namespace-preserves-non-query-mode-name ()
+  "Updating namespace metadata must not overwrite non-query buffer mode names."
+  (let* ((conn (make-clutch-test-conn))
+         (query-buf (generate-new-buffer " *clutch-ns-query*"))
+         (other-buf (generate-new-buffer " *clutch-ns-other*"))
+         mode-line-updated)
+    (unwind-protect
+        (progn
+          (with-current-buffer query-buf
+            (clutch-mode)
+            (setq-local clutch-connection conn
+                        clutch--connection-params '(:backend sqlite :database "old")))
+          (with-current-buffer other-buf
+            (special-mode)
+            (setq-local clutch-connection conn
+                        clutch--connection-params '(:backend sqlite :database "old")
+                        mode-name "Clutch-ER"))
+          (cl-letf (((symbol-function 'clutch-db-update-namespace-params)
+                     (lambda (_conn params)
+                       (plist-put (copy-sequence params) :database "new")))
+                    ((symbol-function 'clutch--update-mode-line)
+                     (lambda () (push (current-buffer) mode-line-updated))))
+            (clutch--remember-connection-namespace conn))
+          (should (equal mode-line-updated (list query-buf)))
+          (should (equal (buffer-local-value 'mode-name other-buf) "Clutch-ER"))
+          (should (equal (plist-get (buffer-local-value 'clutch--connection-params other-buf)
+                                    :database)
+                         "new")))
+      (kill-buffer query-buf)
+      (kill-buffer other-buf))))
+
 ;;; clutch-test-connection.el ends here

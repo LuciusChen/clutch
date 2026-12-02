@@ -1414,8 +1414,10 @@ a sole * that Oracle rejects next to other columns (ORA-00923)."
                                                :schema "ZJSY")))
         lookup)
     (cl-letf (((symbol-function 'clutch-jdbc--oracle-base-table-p)
-               (lambda (metadata-conn table)
-                 (setq lookup (list (clutch-jdbc--conn-schema metadata-conn) table))
+               (lambda (metadata-conn table &optional schema _catalog)
+                 (should (eq metadata-conn conn))
+                 (setq lookup (list (or schema (clutch-jdbc--conn-schema metadata-conn))
+                                    table))
                  nil)))
       (let ((prep (clutch--prepare-row-identity-query
                    conn "SELECT id FROM APP.reports")))

@@ -2911,7 +2911,8 @@ throughout."
                   (dolist (changed '(nil t))
                     (when changed
                       (clutch-db-query conn (format "ALTER TABLE %s ALTER body TYPE boolean USING (id=1)" table)))
-                    (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) path)))
+                    (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) path))
+                              ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
                       (clutch-test--with-minibuffer-answers '("utf-8")
                         (clutch--export-result 'csv 'file))
                       (clutch-test--await-queries))
@@ -3166,6 +3167,7 @@ output, as a remote file does, and keeps every row in order."
                 (let ((clutch-jdbc-fetch-size 50) (clutch-export-page-size 200)
                       (paged (symbol-function 'clutch-db-build-paged-sql)) used-pages)
                   (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) path))
+                            ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
                             ((symbol-function 'clutch-db-build-paged-sql)
                              (lambda (&rest args) (setq used-pages t) (apply paged args))))
                     (clutch-test--with-minibuffer-answers '("utf-8") (clutch--export-result 'csv 'file))

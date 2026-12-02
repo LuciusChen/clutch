@@ -342,7 +342,9 @@ without its filter, \\`W' and row editing."
                                (ert-fail
                                 (format "Unexpected prompt: %s" prompt)))))
                           ((symbol-function 'read-file-name)
-                           (lambda (&rest _args) path)))
+                           (lambda (&rest _args) path))
+                          ((symbol-function 'yes-or-no-p)
+                           (lambda (&rest _args) t)))
                   (clutch-test--type-keys keys)
                   (clutch-test--await-queries)
                   (should (equal coding-label expected-coding-label))

@@ -6186,7 +6186,7 @@ out, which broke the Oracle statement and left SQL Server unpaged."
 ;;;; Unit tests — metadata accessors
 
 (ert-deftest clutch-db-test-mysql-object-warmup-uses-wire-async ()
-  "Warmup sends asynchronously and shares the synchronous object mapping."
+  "Warmup sends asynchronously, queues when busy, and shares object mapping."
   (require 'clutch-db-mysql)
   (let ((conn (make-mysql-conn :database "testdb")))
     (cl-letf (((symbol-function 'mysql-query-async) nil))
@@ -6199,7 +6199,8 @@ out, which broke the Oracle statement and left SQL Server unpaged."
                     (sequences nil)))
       (pcase-let ((`(,category ,rows) case))
         (let (pending sent expected actual failure)
-          (cl-letf (((symbol-function 'mysql-query)
+          (cl-letf (((symbol-function 'mysql-live-p) (lambda (_) t))
+                    ((symbol-function 'mysql-query)
                      (lambda (_conn _sql) (make-mysql-result :rows rows)))
                     ((symbol-function 'mysql-busy-p) (lambda (_) nil))
                     ((symbol-function 'mysql-query-async)
@@ -6216,12 +6217,33 @@ out, which broke the Oracle statement and left SQL Server unpaged."
               (funcall pending (make-mysql-result :rows rows) nil))
             (should (equal actual expected))
             (when pending
+              (setq pending nil failure nil)
+              (should (clutch-db-list-objects-async
+                       conn category #'ignore (lambda (error) (setq failure error))))
               (funcall pending nil '(mysql-query-error "denied"))
               (should (string-match-p "denied" failure))
+              (setq failure nil)
               (cl-letf (((symbol-function 'mysql-query-async)
                          (lambda (&rest _) (signal 'mysql-connection-error '("closed")))))
-                (should-error (clutch-db-list-objects-async conn category #'ignore)
-                              :type 'clutch-db-error)))))))))
+                (should (clutch-db-list-objects-async
+                         conn category #'ignore (lambda (error) (setq failure error))))
+                (should (string-match-p "closed" failure))))))))
+    (let ((busy t) sent pending retry actual)
+      (cl-letf (((symbol-function 'mysql-live-p) (lambda (_) t))
+                ((symbol-function 'mysql-busy-p) (lambda (_) busy))
+                ((symbol-function 'mysql-query-async)
+                 (lambda (_conn sql callback) (setq sent sql pending callback)))
+                ((symbol-function 'run-with-timer)
+                 (lambda (_delay _repeat fn) (setq retry fn))))
+        (should (clutch-db-list-objects-async
+                 conn 'indexes (lambda (entries) (setq actual entries))))
+        (should-not sent)
+        (should retry)
+        (setq busy nil)
+        (funcall retry)
+        (should sent)
+        (funcall pending (make-mysql-result :rows '(("ix" "goods" 0))) nil)
+        (should (equal (plist-get (car actual) :name) "ix"))))))
 
 (ert-deftest clutch-db-test-mysql-metadata ()
   "Test MySQL metadata accessors."
@@ -11046,10 +11068,9 @@ that file, or in a new, empty in-memory database, without a word."
       (should (equal sent '("execute"))))))
 
 (ert-deftest clutch-db-test-jdbc-scoped-metadata-retains-current-owner ()
-  "A schema-scoped metadata view should use the original live RPC owner."
+  "Scoped metadata calls should keep the live connection as RPC owner without cloning."
   (let* ((conn (make-clutch-jdbc-conn :process 'agent :conn-id 7
                                       :params '(:driver oracle :schema "APP")))
-         (view (clutch-jdbc--metadata-conn-for-scope conn "REPORTING"))
          (clutch-jdbc--agent-process 'agent)
          (clutch-jdbc--connections-by-id (make-hash-table :test 'eql))
          (clutch-jdbc--error-details-by-conn (make-hash-table :test 'eq))
@@ -11061,8 +11082,8 @@ that file, or in a new, empty in-memory database, without a word."
               ((symbol-function 'clutch-jdbc--recv-response)
                (lambda (_id _timeout _op request-owner)
                  (setq owner request-owner)
-                 '(:ok t :result (:columns ((:name "ID")))))))
-      (should (equal (clutch-db-list-columns view "USERS") '("ID")))
+                 '(:ok t :result (:primary-keys ("ID"))))))
+      (should (equal (clutch-db-primary-key-columns conn "USERS" "REPORTING") '("ID")))
       (should (eq owner conn))
       (should (equal (alist-get 'schema sent-params) "REPORTING"))
       (should (equal (clutch-jdbc--conn-schema conn) "APP")))))
@@ -11390,5 +11411,53 @@ that file, or in a new, empty in-memory database, without a word."
       (should (string-match-p "CREATE OR REPLACE VIEW %I\\.%I AS" (nth 2 queries)))
       (should (string-match-p "schemaname = 'other'" (nth 2 queries)))
       (should (string-match-p "schemaname = 'other'" (nth 3 queries))))))
+
+(ert-deftest clutch-db-test-backend-feature-ignores-nil ()
+  "Nil backend must not normalize or resolve to the JDBC feature."
+  (should-not (clutch-backend-normalize nil))
+  (should-not (clutch-backend-feature nil)))
+
+(ert-deftest clutch-db-test-sqlite-composite-primary-key-order ()
+  "SQLite composite primary keys must follow PRAGMA table_info pk ordinal."
+  (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
+  (let ((conn (clutch-db-connect 'sqlite '(:database ":memory:"))))
+    (unwind-protect
+        (progn
+          (clutch-db-query
+           conn "CREATE TABLE pair_pk (a INT, b INT, PRIMARY KEY (b, a))")
+          (should (equal (clutch-db-primary-key-columns conn "pair_pk")
+                         '("b" "a"))))
+      (clutch-db-disconnect conn))))
+
+(ert-deftest clutch-db-test-mongodb-browseable-objects-single-listing ()
+  "MongoDB browseable object entries should only list collections once."
+  (require 'clutch-mongodb)
+  (let ((conn (make-clutch-mongodb-conn :database "shop"))
+        (calls 0))
+    (cl-letf (((symbol-function 'clutch-db-list-tables)
+               (lambda (_conn)
+                 (cl-incf calls)
+                 '("orders" "users"))))
+      (should (equal (clutch-db-browseable-object-entries conn)
+                     '((:name "orders" :schema "shop" :type "COLLECTION")
+                       (:name "users" :schema "shop" :type "COLLECTION"))))
+      (should (= calls 1)))))
+
+(ert-deftest clutch-db-test-mysql-set-current-schema-timeout-without-refresh ()
+  "MySQL schema-switch timeout recovery must not call unbound refresh helpers."
+  (require 'mysql)
+  (require 'clutch-db-mysql)
+  (let ((conn (make-mysql-conn :database "app"))
+        disconnected)
+    (cl-letf (((symbol-function 'mysql-select-database)
+               (lambda (&rest _) (signal 'mysql-timeout '("timed out"))))
+              ((symbol-function 'clutch-db-mysql--drain-interrupted-response)
+               (lambda (&rest _) t))
+              ((symbol-function 'mysql-refresh-current-database) nil)
+              ((symbol-function 'mysql-disconnect)
+               (lambda (_c) (setq disconnected t))))
+      (should-error (clutch-db-set-current-schema conn "other")
+                    :type 'clutch-db-error)
+      (should disconnected))))
 
 ;;; clutch-db-test.el ends here

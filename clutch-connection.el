@@ -2107,52 +2107,63 @@ and TIMEOUT is the maximum wait in seconds."
              (reason (clutch--ssh-diagnose-output ssh-host output)))
         (clutch--ssh-tunnel-error params buffer reason))))))
 
+(defun clutch--start-ssh-local-forward
+    (params process-name buffer-name ssh-target sharing-options &optional extra-args)
+  "Start an OpenSSH local port forward to SSH-TARGET for PARAMS.
+PROCESS-NAME and BUFFER-NAME name the child process and log buffer.
+SHARING-OPTIONS and EXTRA-ARGS are passed to `ssh' before SSH-TARGET.
+Return a plist with :process, :local-port, and :buffer."
+  (let* ((local-port (clutch--allocate-local-port))
+         (buffer (get-buffer-create buffer-name))
+         (timeout (or (plist-get params :connect-timeout)
+                      clutch-connect-timeout-seconds))
+         (wait-params (if (equal (plist-get params :ssh-host) ssh-target)
+                          params
+                        (plist-put (copy-sequence params) :ssh-host ssh-target)))
+         proc ready)
+    (with-current-buffer buffer
+      (erase-buffer))
+    ;; The readiness wait is quittable; without the unwind a C-g there
+    ;; leaves the ssh -N process running with nothing tracking it.
+    (unwind-protect
+        (progn
+          (setq proc (make-process
+                      :name process-name
+                      :buffer buffer
+                      :command (append
+                                '("ssh")
+                                sharing-options
+                                (list "-N"
+                                      "-o" "BatchMode=yes"
+                                      "-o" "ExitOnForwardFailure=yes"
+                                      "-L" (format "127.0.0.1:%d:%s:%s"
+                                                   local-port
+                                                   (plist-get params :host)
+                                                   (plist-get params :port)))
+                                extra-args
+                                (list ssh-target))
+                      :coding 'utf-8
+                      :noquery t))
+          (clutch--wait-for-ssh-tunnel proc local-port wait-params buffer timeout)
+          (setq ready t))
+      (unless ready
+        (when (and proc (process-live-p proc))
+          (delete-process proc))))
+    (list :process proc :local-port local-port :buffer buffer)))
+
 (defun clutch--start-ssh-tunnel (params)
   "Start an SSH tunnel for PARAMS using the user's OpenSSH config."
   (unless (executable-find "ssh")
     (user-error "SSH tunnels require the OpenSSH client executable `ssh'"))
   (clutch--validate-network-forward-params params "SSH tunnels")
   (let* ((ssh-host (plist-get params :ssh-host))
-         (local-port (clutch--allocate-local-port))
-         (buffer (get-buffer-create (format " *clutch-ssh %s*" ssh-host)))
-         (timeout (or (plist-get params :connect-timeout)
-                      clutch-connect-timeout-seconds))
-         (proc nil))
-    (with-current-buffer buffer
-      (erase-buffer))
-    ;; The readiness wait is quittable; without the unwind a C-g there
-    ;; leaves the ssh -N process running with nothing tracking it.
-    (let (ready)
-      (unwind-protect
-          (progn
-            (setq proc (make-process
-                        :name (format "clutch-ssh-%s" ssh-host)
-                        :buffer buffer
-                        :command (append
-                                  '("ssh")
-                                  (clutch--ssh-sharing-options)
-                                  (list "-N"
-                                        "-o" "BatchMode=yes"
-                                        "-o" "ExitOnForwardFailure=yes"
-                                        "-L" (format "127.0.0.1:%d:%s:%s"
-                                                     local-port
-                                                     (plist-get params :host)
-                                                     (plist-get params :port))
-                                        ssh-host))
-                        :coding 'utf-8
-                        :noquery t))
-            (clutch--wait-for-ssh-tunnel
-             proc local-port (plist-put (copy-sequence params) :ssh-host ssh-host)
-             buffer timeout)
-            (setq ready t))
-        (unless ready
-          (when (and proc (process-live-p proc))
-            (delete-process proc)))))
-    (list :kind 'ssh
-          :process proc
-          :local-port local-port
-          :buffer buffer
-          :ssh-host ssh-host)))
+         (forward (clutch--start-ssh-local-forward
+                   params
+                   (format "clutch-ssh-%s" ssh-host)
+                   (format " *clutch-ssh %s*" ssh-host)
+                   ssh-host
+                   (clutch--ssh-sharing-options))))
+    (append (list :kind 'ssh) forward (list :ssh-host ssh-host))))
 
 (defun clutch--tramp-forward-buffer-name (tramp-default-directory host port)
   "Return the TRAMP TCP forward buffer name for TRAMP-DEFAULT-DIRECTORY HOST PORT."
@@ -2249,53 +2260,20 @@ since ssh keeps the first value it reads for each."
          (vec (clutch--tramp-dissect-file-name tramp-default-directory))
          (host (plist-get params :host))
          (port (plist-get params :port))
-         (local-port (clutch--allocate-local-port))
-         (target (clutch--tramp-ssh-target vec))
-         (ssh-port (tramp-file-name-port vec))
          (proxyjump (clutch--tramp-proxyjump vec))
-         (buffer (get-buffer-create
-                  (clutch--tramp-forward-buffer-name
-                   tramp-default-directory host port)))
-         (timeout (or (plist-get params :connect-timeout)
-                      clutch-connect-timeout-seconds))
-         proc)
-    (with-current-buffer buffer
-      (erase-buffer))
-    ;; Same quit window as `clutch--start-ssh-tunnel': the readiness wait
-    ;; must not orphan the forward process.
-    (let (ready)
-      (unwind-protect
-          (progn
-            (setq proc (make-process
-                        :name (format "clutch-tramp-ssh-%s:%s" host port)
-                        :buffer buffer
-                        :command (append
-                                  '("ssh")
-                                  (clutch--ssh-sharing-options vec)
-                                  (list "-N"
-                                        "-o" "BatchMode=yes"
-                                        "-o" "ExitOnForwardFailure=yes"
-                                        "-L" (format "127.0.0.1:%d:%s:%s"
-                                                     local-port host port))
-                                  (when proxyjump
-                                    (list "-J" proxyjump))
-                                  (when ssh-port
-                                    (list "-p" (format "%s" ssh-port)))
-                                  (list target))
-                        :coding 'utf-8
-                        :noquery t))
-            (clutch--wait-for-ssh-tunnel
-             proc local-port (plist-put (copy-sequence params) :ssh-host target)
-             buffer timeout)
-            (setq ready t))
-        (unless ready
-          (when (and proc (process-live-p proc))
-            (delete-process proc)))))
-    (list :kind 'tramp
-          :process proc
-          :local-port local-port
-          :buffer buffer
-          :tramp-default-directory tramp-default-directory)))
+         (ssh-port (tramp-file-name-port vec))
+         (forward (clutch--start-ssh-local-forward
+                   params
+                   (format "clutch-tramp-ssh-%s:%s" host port)
+                   (clutch--tramp-forward-buffer-name
+                    tramp-default-directory host port)
+                   (clutch--tramp-ssh-target vec)
+                   (clutch--ssh-sharing-options vec)
+                   (append (when proxyjump (list "-J" proxyjump))
+                           (when ssh-port (list "-p" (format "%s" ssh-port)))))))
+    (append (list :kind 'tramp)
+            forward
+            (list :tramp-default-directory tramp-default-directory))))
 
 (defun clutch--tramp-container-command (vec host port)
   "Return the process command for container TRAMP VEC to reach HOST PORT."
@@ -2736,7 +2714,11 @@ The password is resolved via `auth-source' before falling back to `read-passwd'.
         (with-current-buffer buf
           (when updated
             (setq-local clutch--connection-params updated))
-          (clutch--update-mode-line))))))
+          (cond
+           ((clutch--query-buffer-p)
+            (clutch--update-mode-line))
+           ((derived-mode-p 'clutch-result-mode)
+            (clutch--refresh-result-status-line))))))))
 
 (defun clutch--shown-namespace ()
   "Return the namespace in the current buffer's mode line."
