@@ -492,51 +492,29 @@ Sessions with the same label use the same base name."
              (or (clutch-result--effective-query) "")
              (clutch-db-connection-sql-dialect clutch-connection)))))
 
-(defconst clutch-result--action-requirements
-  '((sql-mutation . (:surface sql))
-    (copy-insert . (:surface sql))
-    (copy-update . (:surface sql))
-    (export-insert . (:surface sql))
-    (export-update . (:surface sql))
-    (document-insert-one . (:surface document :mutation insert-one))
-    (document-insert-many . (:surface document :mutation insert-many))
-    (document-replace-one . (:surface document :mutation replace-one))
-    (document-delete-one . (:surface document :mutation delete-one))
-    (document-update-one-set . (:surface document :mutation update-one-set))
-    (export-document-insert-many . (:surface document :mutation insert-many)))
-  "Result action requirements keyed by logical action symbol.")
-
-(defun clutch-result--action-requirement (action)
-  "Return requirement plist for result ACTION."
-  (or (alist-get action clutch-result--action-requirements)
-      (error "Unknown result action: %s" action)))
+(defconst clutch-result--document-mutations
+  '((document-insert-one . insert-one)
+    (document-insert-many . insert-many)
+    (document-replace-one . replace-one)
+    (document-delete-one . delete-one)
+    (document-update-one-set . update-one-set))
+  "Map result copy formats to document backend operations.")
 
 (defun clutch-result--action-supported-p (action)
   "Return non-nil when result ACTION is available in the current buffer."
-  (let* ((req (clutch-result--action-requirement action))
-         (surface (plist-get req :surface))
-         (mutation (plist-get req :mutation)))
-    (pcase surface
-      ('sql
-       (clutch-db-sql-surface-p clutch-connection clutch--connection-params))
-      ('document
-       (and (clutch-db-native-document-surface-p
-             clutch-connection clutch--connection-params)
-            (or (null mutation)
-                (clutch-db-document-mutation-supported-p
-                 clutch-connection mutation))))
-      (_
-       (error "Unknown result action surface: %s" surface)))))
+  (if (eq action 'sql-mutation)
+      (clutch-db-sql-surface-p clutch-connection clutch--connection-params)
+    (when-let* ((mutation (alist-get action clutch-result--document-mutations)))
+      (and (clutch-db-native-document-surface-p clutch-connection clutch--connection-params)
+           (clutch-db-document-mutation-supported-p clutch-connection mutation)))))
 
 (defun clutch-result--require-action (action op)
   "Signal unless result ACTION is available for OP."
   (unless (clutch-result--action-supported-p action)
-    (pcase (plist-get (clutch-result--action-requirement action) :surface)
-      ('sql
+    (if (eq action 'sql-mutation)
        (user-error "%s is SQL-only and is not available for non-SQL results"
-                   op))
-      (_
-       (user-error "%s is not available for this result" op)))))
+                   op)
+      (user-error "%s is not available for this result" op))))
 
 (defun clutch-result--document-source-collection (op)
   "Return source collection for document OP, or signal a user error."
@@ -2161,11 +2139,11 @@ header from tabular formats."
     ((or 'tsv 'csv 'org-table)
      (clutch-result--copy-rows format rect omit-header))
     ('insert
-     (clutch-result--require-action 'copy-insert "Copy INSERT SQL")
+     (clutch-result--require-action 'sql-mutation "Copy INSERT SQL")
      (clutch-result--require-connection)
      (clutch-result--copy-rows 'insert rect))
     ('update
-     (clutch-result--require-action 'copy-update "Copy UPDATE SQL")
+     (clutch-result--require-action 'sql-mutation "Copy UPDATE SQL")
      (clutch-result--copy-rows 'update rect))
     ((or 'document-insert-one 'document-insert-many
          'document-replace-one 'document-delete-one
@@ -2292,9 +2270,9 @@ Header controls tabular copy formats and defaults to Yes."
    ("c" "CSV"             clutch-result-copy-csv)
    ("o" "Org table"       clutch-result-copy-org-table)
    ("i" "INSERT SQL"      clutch-result-copy-insert
-    :if (lambda () (clutch-result--action-supported-p 'copy-insert)))
+    :if (lambda () (clutch-result--action-supported-p 'sql-mutation)))
    ("u" "UPDATE SQL"      clutch-result-copy-update
-    :if (lambda () (clutch-result--action-supported-p 'copy-update)))]
+    :if (lambda () (clutch-result--action-supported-p 'sql-mutation)))]
   ["Document helper"
    :pad-keys t
    :if (lambda ()
@@ -3579,19 +3557,19 @@ OP is a short operation description used in user-facing error messages."
             :copy-message "Copied %d row%s as TSV"
             :file-message "Exported %d row%s to %s (%s)"
             :file-coding delimited))
-    (insert . (:action export-insert
+    (insert . (:action sql-mutation
                :content clutch--export-insert-content
                :file-prompt "Export SQL to file: "
                :default-file "export.sql"
                :copy-message "Copied %d row%s as INSERT SQL"
                :file-message "Exported %d row%s as INSERT SQL to %s"))
-    (update . (:action export-update
+    (update . (:action sql-mutation
                :content clutch--export-update-content
                :file-prompt "Export SQL to file: "
                :default-file "export.sql"
                :copy-message "Copied %d row%s as UPDATE SQL"
                :file-message "Exported %d row%s as UPDATE SQL to %s"))
-    (document-insert-many . (:action export-document-insert-many
+    (document-insert-many . (:action document-insert-many
                              :content clutch--export-document-insert-many-content
                              :file-prompt "Export document helper to file: "
                              :default-file "documents.txt"
@@ -3628,8 +3606,7 @@ When OMIT-HEADER is non-nil, omit headers from tabular formats."
            ((or 'document-insert-one 'document-insert-many
                 'document-replace-one 'document-delete-one
                 'document-update-one-set)
-            (let* ((action (plist-get (clutch-result--action-requirement kind)
-                                      :mutation))
+            (let* ((action (alist-get kind clutch-result--document-mutations))
                    (op (format "copy %s" kind))
                    (collection (clutch-result--document-source-collection op))
                    (documents (clutch-result--document-source-documents rows op))
@@ -3842,16 +3819,17 @@ to Clipboard; switch it to File before choosing an export format."
          (clutch-result--export-kind-available-p 'document-insert-many))
    ("M" "Insert many" clutch-result--export-document-insert-many)])
 
+(defun clutch--export-lines (lines)
+  "Join export LINES, terminating each with a newline."
+  (if lines (concat (mapconcat #'identity lines "\n") "\n") ""))
+
 (defun clutch--export-delimited-content
     (rows columns delimiter &optional omit-header col-indices)
   "Return export text for ROWS and COLUMNS separated by DELIMITER.
 COL-INDICES selects the cells in header order, defaulting to the leading cells.
 When OMIT-HEADER is non-nil, omit the column header."
-  (let ((lines (clutch--delimited-lines-for-rows
-                rows columns delimiter col-indices omit-header)))
-    (if lines
-        (concat (mapconcat #'identity lines "\n") "\n")
-      "")))
+  (clutch--export-lines
+   (clutch--delimited-lines-for-rows rows columns delimiter col-indices omit-header)))
 
 (defun clutch--export-csv-content (rows columns &optional omit-header col-indices)
   "Return CSV text for ROWS with header COLUMNS.
@@ -4128,18 +4106,14 @@ returns, and it does not run when the export fails."
   "Return INSERT export text for ROWS using the prepared SELECTION, if any."
   (let ((stmts (clutch-result--build-insert-statements-for-rows
                 rows (unless selection (clutch--visible-columns)) selection)))
-    (if stmts
-        (concat (mapconcat #'identity stmts "\n") "\n")
-      "")))
+    (clutch--export-lines stmts)))
 
 (defun clutch--export-update-content (rows)
   "Return UPDATE statement export text for ROWS using current result metadata."
   (let* ((col-indices (clutch--visible-columns))
          (stmts (clutch-result--build-update-statements-for-rows
                  rows col-indices "export UPDATE SQL")))
-    (if stmts
-        (concat (mapconcat #'identity stmts "\n") "\n")
-      "")))
+    (clutch--export-lines stmts)))
 
 (defun clutch--export-document-insert-many-content (rows)
   "Return native document insertMany export text for ROWS."
@@ -4151,9 +4125,7 @@ returns, and it does not run when the export fails."
            rows "export document insert-many"))
          (stmts (clutch-db-document-mutation-snippets
                  clutch-connection 'insert-many collection documents)))
-    (if stmts
-        (concat (mapconcat #'identity stmts "\n") "\n")
-      "")))
+    (clutch--export-lines stmts)))
 
 (defvar clutch-result--export-write-size (* 1024 1024)
   "Characters of export text to collect before appending them to the file.

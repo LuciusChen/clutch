@@ -471,14 +471,14 @@ DUPLICATE-COUNTS maps object names to the number of visible entries."
                  'invisible t))
       name)))
 
-(defun clutch--object-entry-annotation (entry duplicate-counts)
+(defun clutch--object-entry-annotation (entry duplicate-counts &optional width)
   "Return a propertized minibuffer annotation string for object ENTRY.
-Use DUPLICATE-COUNTS to disambiguate duplicates."
+Use DUPLICATE-COUNTS to disambiguate duplicates and WIDTH to align labels."
   (let* ((label (clutch--object-entry-label entry))
          (detail (clutch--object-entry-display-detail entry duplicate-counts)))
     (concat
      (propertize "  " 'face 'shadow)
-     (propertize label
+     (propertize (if width (format (format "%%-%ds" width) label) label)
                  'face (if (equal (plist-get entry :source-schema) "PUBLIC")
                            'clutch-object-public-source-face
                          'clutch-object-source-face))
@@ -488,36 +488,15 @@ Use DUPLICATE-COUNTS to disambiguate duplicates."
         (propertize detail 'face 'clutch-object-type-face))))))
 
 (defun clutch--object-entry-affixation (cands entry-map duplicate-counts)
-  "Return affixated completion tuples for object CANDS.
-Use ENTRY-MAP and DUPLICATE-COUNTS to build labels and annotations."
-  (let* ((labels
-          (mapcar (lambda (cand)
-                    (clutch--object-entry-label (gethash cand entry-map)))
-                  cands))
-         (label-width (if labels
-                          (apply #'max (mapcar #'string-width labels))
-                        0)))
-    (mapcar
-     (lambda (cand)
-       (let* ((entry (gethash cand entry-map))
-              (label (clutch--object-entry-label entry))
-              (detail (clutch--object-entry-display-detail entry duplicate-counts))
-              (label-face (if (equal (plist-get entry :source-schema) "PUBLIC")
-                              'clutch-object-public-source-face
-                            'clutch-object-source-face))
-              (suffix
-               (concat
-                (propertize "  " 'face 'shadow)
-                (propertize
-                 (format (format "%%-%ds" label-width) label)
-                 'face label-face)
-                (if detail
-                    (concat
-                     (propertize "  " 'face 'shadow)
-                     (propertize detail 'face 'clutch-object-type-face))
-                  ""))))
-         (list cand "" suffix)))
-     cands)))
+  "Annotate CANDS from ENTRY-MAP, aligning labels and disambiguating duplicates.
+DUPLICATE-COUNTS holds the number of candidates per name."
+  (let ((width (cl-loop for cand in cands
+                        maximize (string-width
+                                  (clutch--object-entry-label (gethash cand entry-map))))))
+    (mapcar (lambda (cand)
+              (list cand "" (clutch--object-entry-annotation
+                             (gethash cand entry-map) duplicate-counts width)))
+            cands)))
 
 (cl-defun clutch--object-entry-reader
     (conn prompt entries &optional initial-input &key default-entry selection-only)
@@ -1383,20 +1362,22 @@ or starting another schema refresh."
 (define-derived-mode clutch-describe-mode special-mode "clutch-describe"
   "Major mode for clutch object describe buffers.")
 
+(defun clutch--require-object-connection (context)
+  "Return the buffer's connection or the one supplied by its command CONTEXT."
+  (or clutch-connection (plist-get context :connection)
+      (user-error "No active connection")))
+
 ;;;###autoload
 (defun clutch-object-show-ddl-or-source (&optional entry)
   "Show DDL or source for ENTRY."
   (interactive)
   (let* ((source-buffer (current-buffer))
          (context (clutch--command-connection-context))
-         (context-connection (plist-get context :connection))
          (params (plist-get context :params))
          (product (plist-get context :product))
          (entry (or entry
                     (clutch--resolve-object-entry "Show definition: ")))
-         (conn (or clutch-connection
-                   context-connection
-                   (user-error "No active connection")))
+         (conn (clutch--require-object-connection context))
          (name (clutch--object-display-name entry))
          (type (clutch--object-type-string entry)))
     (unless (clutch--object-action-available-p entry 'show-definition conn)
@@ -1558,14 +1539,11 @@ When COLUMNS-ONLY is non-nil, label the comparison's limited scope."
   (interactive)
   (let* ((source-buffer (current-buffer))
          (context (clutch--command-connection-context))
-         (context-connection (plist-get context :connection))
          (params (plist-get context :params))
          (product (plist-get context :product))
          (entry (or entry
                     (clutch--resolve-object-entry "Describe object: ")))
-         (conn (or clutch-connection
-                   context-connection
-                   (user-error "No active connection"))))
+         (conn (clutch--require-object-connection context)))
     (clutch--remember-current-object entry)
     (clutch--with-object-error-capture source-buffer conn entry "describe"
       (clutch--refresh-object-describe-metadata conn entry)
@@ -1598,17 +1576,11 @@ When COLUMNS-ONLY is non-nil, label the comparison's limited scope."
     (setq context (plist-put context :connection conn))
     (plist-put context :source-buffer (current-buffer))))
 
-(defun clutch--document-collection-action-entry (entry action-id)
-  "Return collection ENTRY for document ACTION-ID, prompting when needed."
-  (or entry
-      (clutch--resolve-object-entry
-       (plist-get (clutch--object-action-spec action-id) :prompt)
-       t '("COLLECTION"))))
-
 (defun clutch--run-document-collection-action (entry action-id)
   "Run document collection ACTION-ID for ENTRY and show its metadata."
-  (let* ((entry (clutch--document-collection-action-entry entry action-id))
-         (spec (clutch--object-action-spec action-id))
+  (let* ((spec (clutch--object-action-spec action-id))
+         (entry (or entry (clutch--resolve-object-entry
+                           (plist-get spec :prompt) t '("COLLECTION"))))
          (context (clutch--document-object-action-context entry action-id))
          (conn (plist-get context :connection))
          (source-buffer (plist-get context :source-buffer))
@@ -1657,7 +1629,6 @@ When COLUMNS-ONLY is non-nil, label the comparison's limited scope."
 When ENTRY is nil, use the current table-like object."
   (interactive)
   (let* ((context (clutch--command-connection-context))
-         (context-connection (plist-get context :connection))
          (entry (or entry
                     (clutch--resolve-object-entry "Browse object: " t)))
          (type (clutch--object-type-string entry)))
@@ -1665,9 +1636,7 @@ When ENTRY is nil, use the current table-like object."
       (user-error "%s %s does not support row browsing"
                   type (clutch--object-display-name entry)))
     (clutch--remember-current-object entry)
-    (let* ((conn (or clutch-connection
-                     context-connection
-                     (user-error "No active connection")))
+    (let* ((conn (clutch--require-object-connection context))
            (sql (clutch--object-browse-query conn entry))
            (console (or (and (clutch--query-buffer-p)
                              (eq clutch-connection conn)
@@ -1735,9 +1704,7 @@ When ENTRY is nil, use the current table-like object."
   (let* ((context (clutch--command-connection-context))
          (entry (or entry
                     (clutch--resolve-object-entry "Jump from object: ")))
-         (conn (or clutch-connection
-                   (plist-get context :connection)
-                   (user-error "No active connection")))
+         (conn (clutch--require-object-connection context))
          (target (clutch--read-object-target conn entry)))
     (clutch--remember-current-object target)
     (clutch-object-describe target)))
@@ -1981,13 +1948,7 @@ When ENTRY is nil, use the current table-like object."
     (clutch--run-object-action entry (clutch--object-default-action-id entry))))
 
 ;;;###autoload
-(defun clutch-describe-dwim (&optional entry)
-  "Resolve ENTRY, or an object at point, and open its describe view."
-  (interactive)
-  (clutch--run-object-action
-   (or entry
-       (clutch--resolve-object-entry "Describe object: "))
-   'describe))
+(defalias 'clutch-describe-dwim #'clutch-object-describe)
 
 (defun clutch--embark-action-specs (&optional predicate)
   "Return object actions that should appear in Embark menus.
