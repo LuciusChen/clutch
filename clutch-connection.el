@@ -1109,7 +1109,7 @@ and signal, as going on in the other mode would commit statements, or
 hold them back, unlike the session it replaces."
   (let ((manual (and (clutch-db-manual-commit-supported-p old-conn)
                      (clutch-db-manual-commit-p old-conn)))
-        (conn (clutch--build-conn params)))
+        (conn (clutch-open-connection params)))
     (when (and (clutch-db-manual-commit-supported-p conn)
                (xor manual (clutch-db-manual-commit-p conn)))
       (condition-case err
@@ -2513,9 +2513,14 @@ same credentials as the successful foreground connection."
         (plist-put (copy-sequence params) :password password)
       params)))
 
-(defun clutch--build-conn (params)
-  "Connect to a database using PARAMS, resolving the password via auth-source.
-Returns a live connection object or signals a `user-error'."
+(defun clutch-open-connection (params)
+  "Open a database connection from PARAMS using Clutch connection rules.
+PARAMS must include `:backend' and backend endpoint keys.  It may also include
+Clutch connection keys such as `:ssh-host', `:tramp-default-directory',
+`:profile-entry', `:pass-entry', and
+`:sql-product'.  The caller owns the returned connection and should close it
+with `clutch-close-connection'.  Call `clutch-prepare-connection-params' first
+when the current command source should be allowed to supply TRAMP context."
   (setq params (clutch--canonicalize-connection-params params))
   (let* ((effective-params params)
          (backend (plist-get params :backend))
@@ -2569,16 +2574,6 @@ Returns a live connection object or signals a `user-error'."
       (unless owned
         (when transport
           (clutch--stop-connection-transport transport))))))
-
-(defun clutch-open-connection (params)
-  "Open a database connection from PARAMS using Clutch connection rules.
-PARAMS must include `:backend' and backend endpoint keys.  It may also include
-Clutch connection keys such as `:ssh-host', `:tramp-default-directory',
-`:profile-entry', `:pass-entry', and
-`:sql-product'.  The caller owns the returned connection and should close it
-with `clutch-close-connection'.  Call `clutch-prepare-connection-params' first
-when the current command source should be allowed to supply TRAMP context."
-  (clutch--build-conn params))
 
 (defun clutch--inject-entry-name (params name)
   "Return PARAMS with :pass-entry defaulting to NAME.
@@ -2865,7 +2860,7 @@ as it was, and the session it connects is its own."
           (let ((prior-tx-state (clutch--tx-state old-conn)))
             (clutch--replace-connection old-conn effective-params product)
             (clutch--report-replaced-session "Connected to" prior-tx-state))
-        (let ((conn (clutch--build-conn effective-params)))
+        (let ((conn (clutch-open-connection effective-params)))
           ;; Tearing down the old connection can signal or be quit; until this
           ;; buffer holds CONN, this function still owns it.
           (unwind-protect

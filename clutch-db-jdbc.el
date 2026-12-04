@@ -1111,7 +1111,7 @@ Returns a `clutch-jdbc-conn'."
 
 ;; Each JDBC driver gets its own closure so the driver type is available
 ;; inside clutch-db-jdbc-connect without requiring a redundant :driver key
-;; in the user's params plist (:backend is stripped by clutch--build-conn
+;; in the user's params plist (:backend is stripped by clutch-open-connection
 ;; before the connect-fn is called).
 (dolist (entry clutch-jdbc--driver-metadata)
   (let ((driver (car entry)))

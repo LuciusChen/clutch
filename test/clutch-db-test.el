@@ -98,7 +98,7 @@
 (declare-function clutch-db-sqlite-connect "clutch-db-sqlite" (params))
 (declare-function clutch--manual-backend-choices "clutch-connection" ())
 (declare-function clutch--backend-display-name-from-params "clutch-connection" (params))
-(declare-function clutch--build-conn "clutch-connection" (params))
+(declare-function clutch-open-connection "clutch-connection" (params))
 (declare-function clutch--format-value "clutch-ui" (value))
 (declare-function auth-source-forget-all-cached "auth-source" ())
 (declare-function clutch-db-value-to-literal "clutch-backend"
@@ -299,7 +299,7 @@ authinfo, and PARAMS are explicit connection parameters."
                                   (make-temp-name ,profile-prefix))))
        (clutch-db-test--with-authinfo-profile
            ,profile-var ,fields
-         (let ((,conn-var (clutch--build-conn
+         (let ((,conn-var (clutch-open-connection
                            (append ,params
                                    (list :profile-entry ,profile-var)))))
            (unwind-protect
@@ -5359,7 +5359,7 @@ retired after a quit came back in Auto mode."
                  'fake-conn))
               ((symbol-function 'clutch--connection-alive-p)
                (lambda (_conn) t)))
-      (should (eq (clutch--build-conn
+      (should (eq (clutch-open-connection
                    '(:backend jdbc
                      :url "jdbc:kingbase8://127.0.0.1:54321/test"
                      :display-name "KingbaseES"

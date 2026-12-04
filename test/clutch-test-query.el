@@ -2245,7 +2245,7 @@ call when a backend interrupt succeeds."
            (clutch--tx-state-cache (make-hash-table :test 'eq))
            calls
            (record (lambda (conn auto) (push (list conn auto) calls))))
-      (cl-letf (((symbol-function 'clutch--build-conn) (lambda (_params) new)))
+      (cl-letf (((symbol-function 'clutch-open-connection) (lambda (_params) new)))
         (advice-add 'clutch-db-set-auto-commit :before record)
         (unwind-protect
             (progn
@@ -2322,7 +2322,7 @@ call when a backend interrupt succeeds."
                           (lambda (&rest _)
                             (should allow-revert)
                             (cl-incf reverts))))
-            (cl-letf (((symbol-function 'clutch--build-conn)
+            (cl-letf (((symbol-function 'clutch-open-connection)
                        (lambda (actual-params)
                          (should (equal actual-params params))
                          (cl-incf builds)

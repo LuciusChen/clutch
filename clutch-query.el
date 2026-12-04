@@ -341,7 +341,7 @@ as the automatic reconnect does, rather than with PARAMS."
       (clutch--update-console-buffer-name))
      (t
       (let* ((product (clutch--effective-sql-product params))
-             (conn (clutch--build-conn params))
+             (conn (clutch-open-connection params))
              (buf (or existing
                       (generate-new-buffer "*clutch-console*")))
              (is-new (zerop (buffer-size buf))))
