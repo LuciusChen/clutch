@@ -209,15 +209,14 @@ lists.  Stop before those lists can grow without bound."
 
 (defun clutch-redis--value-cell (value)
   "Return VALUE converted for a Clutch result cell."
-  (cond
-   ((stringp value) (redis-decode-string value))
-   ((numberp value) value)
-   ((null value) nil)
-   ((listp value)
-    (clutch--json-serialize-text
-     (mapcar #'clutch-redis--value-cell value)
-     "Redis nested response"))
-   (t (format "%S" value))))
+  (cl-labels ((decode (item)
+                (cond ((stringp item) (redis-decode-string item))
+                      ((consp item) (cl-map 'vector #'decode item))
+                      ((null item) :null)
+                      (t item))))
+    (when value
+      (let ((cell (decode value)))
+        (if (vectorp cell) (clutch--json-serialize-text cell "Redis nested response") cell)))))
 
 (defun clutch-redis--string-value (value)
   "Return VALUE as a display string."

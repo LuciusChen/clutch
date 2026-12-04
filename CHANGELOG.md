@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.4 - 2026-12-04
+
+### Fixed
+
+- Browsing a Redis stream now displays its event ID and field values in the result grid.
+- JDBC agent 0.2.38 preserves fractional seconds in TIME results and time-zone offsets when supplied by the driver.
+
 ## 0.8.3 - 2026-12-02
 
 ### Changed

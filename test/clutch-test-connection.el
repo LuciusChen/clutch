@@ -260,7 +260,7 @@ fail the comparison rather than coincide."
                          (setq captured-backend backend
                                captured-params params)
                          conn)))
-              (should (eq (clutch--build-conn (plist-get case :params)) conn))
+              (should (eq (clutch-open-connection (plist-get case :params)) conn))
               (should (eq captured-backend (plist-get case :backend)))
               (should (equal captured-params (plist-get case :expected))))))))))
 
@@ -401,7 +401,7 @@ condition crosses the function raw, so cleanup cannot live in that handler."
                            (lambda (_backend _params)
                              (signal signal-condition signal-data))))
                   (condition-case err
-                      (clutch--build-conn
+                      (clutch-open-connection
                        '(:backend pg
                          :host "db.internal"
                          :port 5432
@@ -841,7 +841,7 @@ cannot report the host ready while the tunnel's own login still fails."
                    (setq connect-called t)
                    'fake-conn)))
         (should-error
-         (clutch--build-conn
+         (clutch-open-connection
           '(:backend oracle :host "db" :port 1521 :user "u" :sid "orcl"
             :pass-entry "prod-oracle"))
          :type 'user-error)
@@ -859,7 +859,7 @@ cannot report the host ready while the tunnel's own login still fails."
                  (setq connect-called t)
                  'fake-conn)))
       (let ((err (should-error
-                  (clutch--build-conn
+                  (clutch-open-connection
                    '(:backend mysql :host "db" :port 3306 :user "u"
                      :database "app" :pass-entry "app-prod"))
                   :type 'user-error)))
@@ -1053,7 +1053,7 @@ A missing JDBC driver or agent points to its own fix command instead."
                                  (signal 'clutch-db-error
                                          (list (plist-get case :message))))))
                       (should-error
-                       (clutch--build-conn (plist-get case :params))
+                       (clutch-open-connection (plist-get case :params))
                        :type 'user-error)))))
         (dolist (pattern (plist-get case :mentions))
           (should (string-match-p pattern (cadr err))))
@@ -1068,7 +1068,7 @@ A missing JDBC driver or agent points to its own fix command instead."
                             (signal 'clutch-db-error
                                     '("SSH tunnel to arch failed: SSH authentication to arch was rejected")))))
                  (should-error
-                  (clutch--build-conn '(:backend mysql :host "db" :port 3306 :ssh-host "arch"))
+                  (clutch-open-connection '(:backend mysql :host "db" :port 3306 :ssh-host "arch"))
                   :type 'user-error)))))
     (should (string-match-p
              "SSH tunnel to arch failed: SSH authentication to arch was rejected"
@@ -1087,7 +1087,7 @@ A missing JDBC driver or agent points to its own fix command instead."
                      (signal 'clutch-db-error (list raw-message)))))
           (let ((signaled
                  (should-error
-                  (clutch--build-conn
+                  (clutch-open-connection
                    '(:backend oracle :host "db.example.com" :port 1521
                      :user "scott" :database "orcl"))
                   :type 'user-error)))
@@ -1111,7 +1111,7 @@ A missing JDBC driver or agent points to its own fix command instead."
   "Test that removed timeout keys fail fast with a clear error."
   (clutch-test--without-credentials
     (should-error
-     (clutch--build-conn '(:backend mysql :host "127.0.0.1" :port 3306
+     (clutch-open-connection '(:backend mysql :host "127.0.0.1" :port 3306
                            :user "u" :read-timeout 5))
      :type 'user-error)))
 
@@ -1157,7 +1157,7 @@ A missing JDBC driver or agent points to its own fix command instead."
 (ert-deftest clutch-test-build-conn-errors-without-backend ()
   "Building a connection should fail fast when :backend is missing."
   (let ((err (should-error
-              (clutch--build-conn
+              (clutch-open-connection
                '(:host "127.0.0.1" :port 3306 :user "u" :database "db"))
               :type 'user-error)))
     (should (string-match-p ":backend" (cadr err)))))
@@ -1843,7 +1843,7 @@ Backends without a SQL product, such as Redis, reconnect too."
                             clutch--conn-sql-product product)
                 (when state
                   (puthash old state clutch--tx-state-cache))
-                (cl-letf (((symbol-function 'clutch--build-conn)
+                (cl-letf (((symbol-function 'clutch-open-connection)
                            (lambda (_params) new))
                           ;; The shared backend has no schema to prime and
                           ;; no endpoint to name.
@@ -1880,7 +1880,7 @@ there, as for a DuckDB console moved into an attached database."
                   clutch--connection-params '(:backend jdbc :url "jdbc:duckdb:/tmp/h.duckdb"))
       (cl-letf (((symbol-function 'clutch-db-unreachable-namespace)
                  (lambda (_conn) "att.main"))
-                ((symbol-function 'clutch--build-conn)
+                ((symbol-function 'clutch-open-connection)
                  (lambda (_params) (setq built t) 'new-conn)))
         (should (string-match-p
                  "att\\.main"
@@ -2775,7 +2775,7 @@ it is quit."
                    clutch--connection-transport-cache))
         (with-temp-buffer
           (setq-local clutch-connection old)
-          (cl-letf (((symbol-function 'clutch--build-conn)
+          (cl-letf (((symbol-function 'clutch-open-connection)
                      (lambda (_params) (cl-incf builds) new)))
             (should (eq (car (condition-case err
                                  (progn (clutch--replace-connection
@@ -2849,7 +2849,7 @@ it is quit."
                   clutch--console-name "candidate"
                   clutch--console-ad-hoc-params
                   '(:backend mysql :database "newdb" :password "secret"))
-      (cl-letf (((symbol-function 'clutch--build-conn)
+      (cl-letf (((symbol-function 'clutch-open-connection)
                  (lambda (_params)
                    (signal 'clutch-db-error '("connect failed")))))
         (should (equal (should-error (clutch-connect) :type 'clutch-db-error)
@@ -2885,7 +2885,7 @@ orphan the new connection."
             (setq-local clutch-connection old
                         clutch--console-name "candidate"
                         clutch--console-ad-hoc-params params)
-            (cl-letf (((symbol-function 'clutch--build-conn)
+            (cl-letf (((symbol-function 'clutch-open-connection)
                        (lambda (actual) (push actual built) new)))
               (should-error (clutch-connect) :type 'clutch-db-error))
             (should (equal built (list params)))
@@ -2897,13 +2897,13 @@ orphan the new connection."
 (defmacro clutch-test--with-connect-build-stubs (spec &rest body)
   "Run BODY with connection construction recorded.
 SPEC is (BUILT PRODUCT CONN &optional ACTIVATED).  BUILT records the params
-passed to `clutch--build-conn'; ACTIVATED, when non-nil, records the final
+passed to `clutch-open-connection'; ACTIVATED, when non-nil, records the final
 `clutch--activate-current-buffer-connection' call."
   (declare (indent 1))
   (pcase-let ((`(,built ,product ,conn . ,rest) spec))
     (let ((activated (car rest)))
       `(let ((clutch-test--conn ,conn))
-         (cl-letf (((symbol-function 'clutch--build-conn)
+         (cl-letf (((symbol-function 'clutch-open-connection)
                     (lambda (conn-params)
                       (setq ,built conn-params)
                       clutch-test--conn))
@@ -3487,7 +3487,7 @@ and uncommitted work lost with the old one went unreported."
               (when tx-state
                 (puthash old-conn tx-state clutch--tx-state-cache))
               ;; The test backend has no schema or connection key to render.
-              (cl-letf (((symbol-function 'clutch--build-conn)
+              (cl-letf (((symbol-function 'clutch-open-connection)
                          (lambda (params) (setq built params) new-conn))
                         ((symbol-function 'clutch--connection-key)
                          (lambda (_conn) "test-conn"))

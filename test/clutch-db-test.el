@@ -98,7 +98,7 @@
 (declare-function clutch-db-sqlite-connect "clutch-db-sqlite" (params))
 (declare-function clutch--manual-backend-choices "clutch-connection" ())
 (declare-function clutch--backend-display-name-from-params "clutch-connection" (params))
-(declare-function clutch--build-conn "clutch-connection" (params))
+(declare-function clutch-open-connection "clutch-connection" (params))
 (declare-function clutch--format-value "clutch-ui" (value))
 (declare-function auth-source-forget-all-cached "auth-source" ())
 (declare-function clutch-db-value-to-literal "clutch-backend"
@@ -299,7 +299,7 @@ authinfo, and PARAMS are explicit connection parameters."
                                   (make-temp-name ,profile-prefix))))
        (clutch-db-test--with-authinfo-profile
            ,profile-var ,fields
-         (let ((,conn-var (clutch--build-conn
+         (let ((,conn-var (clutch-open-connection
                            (append ,params
                                    (list :profile-entry ,profile-var)))))
            (unwind-protect
@@ -5359,7 +5359,7 @@ retired after a quit came back in Auto mode."
                  'fake-conn))
               ((symbol-function 'clutch--connection-alive-p)
                (lambda (_conn) t)))
-      (should (eq (clutch--build-conn
+      (should (eq (clutch-open-connection
                    '(:backend jdbc
                      :url "jdbc:kingbase8://127.0.0.1:54321/test"
                      :display-name "KingbaseES"
@@ -8450,7 +8450,8 @@ automatic reconnect worked in the URL's database again."
   (clutch-db-test--with-redis conn
     (let ((string-key (clutch-db-test--redis-live-key "string"))
           (hash-key (clutch-db-test--redis-live-key "hash"))
-          (list-key (clutch-db-test--redis-live-key "list")))
+          (list-key (clutch-db-test--redis-live-key "list"))
+          (stream (clutch-db-test--redis-live-key "orders")))
       (unwind-protect
           (progn
             (should (equal
@@ -8472,10 +8473,15 @@ automatic reconnect worked in the URL's database again."
             (should (equal
                      (clutch-db-result-rows
                       (clutch-db-query conn (format "LRANGE %S 0 -1" list-key)))
-                     '((0 "a") (1 "b")))))
+                     '((0 "a") (1 "b"))))
+            (clutch-db-query conn (format "XADD %S 1-0 order_id 42 status paid" stream))
+            (let* ((query (clutch-db-object-browse-query conn (list :name stream)))
+                   (rows (clutch-db-result-rows (clutch-db-query conn query))))
+              (should (equal (json-parse-string (cadar rows))
+                             ["1-0" ["order_id" "42" "status" "paid"]]))))
         (ignore-errors
-          (clutch-db-query conn (format "DEL %S %S %S"
-                                        string-key hash-key list-key)))))))
+          (clutch-db-query conn (format "DEL %S %S %S %S"
+                                        string-key hash-key list-key stream)))))))
 
 (ert-deftest clutch-db-test-redis-live-select-switches-the-database ()
   "A Redis SELECT should move the connection and its parameters to its database.
@@ -9072,10 +9078,9 @@ Skips unless `clutch-db-test-sql-interface-mongodb-database' and either
   "SQL Server should return rows and report a database switch even on error."
   :tags '(:db-live :jdbc-live :mssql-live)
   (clutch-db-test--with-mssql conn
-    (let ((result (clutch-db-query conn "SELECT 1 AS n")))
-      (should (clutch-db-result-p result))
-      (should (= (length (clutch-db-result-rows result)) 1))
-      (should (equal (format "%s" (caar (clutch-db-result-rows result))) "1")))
+    (let ((sql "SELECT 1 AS n, CAST('09:30:17.120000' AS TIME(6)) AS starts_at"))
+      (should (equal (clutch-db-result-rows (clutch-db-query conn sql))
+                     '((1 "09:30:17.12")))))
     (should-error (clutch-db-query conn "USE tempdb; THROW 50000, 'after USE', 1")
                   :type 'clutch-db-error)
     (should (equal (clutch-db-database conn) "tempdb"))

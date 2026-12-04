@@ -55,13 +55,13 @@
   :type 'directory
   :group 'clutch-jdbc)
 
-(defcustom clutch-jdbc-agent-version "0.2.37"
+(defcustom clutch-jdbc-agent-version "0.2.38"
   "Version of clutch-jdbc-agent to use."
   :type 'string
   :group 'clutch-jdbc)
 
 (defcustom clutch-jdbc-agent-sha256
-  "736c29d31eb0615941aa5ae02174637ce04f6c64ceeb4407fd734f69b7f054f2"
+  "af3c22c3ac908c000519ee59373dceff2e09cae18daacc0c4568abd1aebc84a7"
   "Expected SHA-256 for the configured clutch-jdbc-agent jar.
 Set this to nil to disable checksum verification for a locally built jar."
   :type '(choice (const :tag "Disable verification" nil) string)
@@ -1111,7 +1111,7 @@ Returns a `clutch-jdbc-conn'."
 
 ;; Each JDBC driver gets its own closure so the driver type is available
 ;; inside clutch-db-jdbc-connect without requiring a redundant :driver key
-;; in the user's params plist (:backend is stripped by clutch--build-conn
+;; in the user's params plist (:backend is stripped by clutch-open-connection
 ;; before the connect-fn is called).
 (dolist (entry clutch-jdbc--driver-metadata)
   (let ((driver (car entry)))
