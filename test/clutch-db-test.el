@@ -8450,7 +8450,8 @@ automatic reconnect worked in the URL's database again."
   (clutch-db-test--with-redis conn
     (let ((string-key (clutch-db-test--redis-live-key "string"))
           (hash-key (clutch-db-test--redis-live-key "hash"))
-          (list-key (clutch-db-test--redis-live-key "list")))
+          (list-key (clutch-db-test--redis-live-key "list"))
+          (stream (clutch-db-test--redis-live-key "orders")))
       (unwind-protect
           (progn
             (should (equal
@@ -8472,10 +8473,15 @@ automatic reconnect worked in the URL's database again."
             (should (equal
                      (clutch-db-result-rows
                       (clutch-db-query conn (format "LRANGE %S 0 -1" list-key)))
-                     '((0 "a") (1 "b")))))
+                     '((0 "a") (1 "b"))))
+            (clutch-db-query conn (format "XADD %S 1-0 order_id 42 status paid" stream))
+            (let* ((query (clutch-db-object-browse-query conn (list :name stream)))
+                   (rows (clutch-db-result-rows (clutch-db-query conn query))))
+              (should (equal (json-parse-string (cadar rows))
+                             ["1-0" ["order_id" "42" "status" "paid"]]))))
         (ignore-errors
-          (clutch-db-query conn (format "DEL %S %S %S"
-                                        string-key hash-key list-key)))))))
+          (clutch-db-query conn (format "DEL %S %S %S %S"
+                                        string-key hash-key list-key stream)))))))
 
 (ert-deftest clutch-db-test-redis-live-select-switches-the-database ()
   "A Redis SELECT should move the connection and its parameters to its database.

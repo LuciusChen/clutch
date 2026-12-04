@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Browsing a Redis stream now displays its event ID and field values in the result grid.
+
 ## 0.8.3 - 2026-12-02
 
 ### Changed
