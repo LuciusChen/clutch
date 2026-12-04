@@ -9078,10 +9078,9 @@ Skips unless `clutch-db-test-sql-interface-mongodb-database' and either
   "SQL Server should return rows and report a database switch even on error."
   :tags '(:db-live :jdbc-live :mssql-live)
   (clutch-db-test--with-mssql conn
-    (let ((result (clutch-db-query conn "SELECT 1 AS n")))
-      (should (clutch-db-result-p result))
-      (should (= (length (clutch-db-result-rows result)) 1))
-      (should (equal (format "%s" (caar (clutch-db-result-rows result))) "1")))
+    (let ((sql "SELECT 1 AS n, CAST('09:30:17.120000' AS TIME(6)) AS starts_at"))
+      (should (equal (clutch-db-result-rows (clutch-db-query conn sql))
+                     '((1 "09:30:17.12")))))
     (should-error (clutch-db-query conn "USE tempdb; THROW 50000, 'after USE', 1")
                   :type 'clutch-db-error)
     (should (equal (clutch-db-database conn) "tempdb"))
