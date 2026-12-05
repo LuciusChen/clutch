@@ -16,6 +16,24 @@
   (should (fboundp 'clutch-debug-mode))
   (should (boundp 'clutch-debug-mode)))
 
+(ert-deftest clutch-architecture-source-boundaries ()
+  (let ((file (make-temp-file "clutch-adapter-" nil ".el")))
+    (unwind-protect
+        (dolist (case '((";; redis--decode\n(message \"mysql--read\")\n(clutch-mongodb--local)" nil)
+                        ("(funcall #'mysql--read)" "external private API mysql--read")
+                        ("(require 'mongodb-wire)" "external private API")
+                        (";; Package-Requires: ((emacs \"29\"))" "package header belongs")))
+          (with-temp-file file
+            (insert ";;; example.el --- Sample -*- lexical-binding: t; -*-\n"
+                    ";; SPDX-License-Identifier: GPL-3.0-or-later\n" (car case)))
+          (if (cadr case)
+              (should (string-match-p
+                       (cadr case)
+                       (error-message-string
+                        (should-error (clutch--architecture-check-file file t)))))
+            (clutch--architecture-check-file file t)))
+      (delete-file file))))
+
 (ert-deftest clutch-architecture-reader-cases ()
   "Exercise dependency and source-reference reader cases."
   (let ((file (make-temp-file "clutch-architecture-" nil ".el" "(valid)\n(truncated")))

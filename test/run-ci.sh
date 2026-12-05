@@ -80,6 +80,7 @@ Targets:
   db-live        Run database backend live tests using configured credentials.
   byte-compile   Byte-compile distributable clutch*.el files.
   package-lint   Run package-lint with clutch.el as package metadata source.
+  docs           Check links and configuration examples in current guides.
   checkdoc       Run checkdoc on distributable clutch*.el files.
   architecture   Check Clutch module dependency boundaries.
   native-live    Run native backend/UI live tests against local containers.
@@ -176,6 +177,7 @@ run_target() {
       run_package_lint
       run_checkdoc
       run_architecture
+      python3 "$repo/test/check-docs.py"
       ;;
     smoke)
       run_main_tests_matching "'(tag :smoke)"
@@ -236,6 +238,7 @@ run_target() {
     package-lint) run_package_lint ;;
     checkdoc) run_checkdoc ;;
     architecture) run_architecture ;;
+    docs) python3 "$repo/test/check-docs.py" ;;
     native-live) run_native_live ;;
     -h|--help) usage ;;
     *)
