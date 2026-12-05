@@ -297,6 +297,38 @@ NODES names modules and DEPENDENCIES is the edge list from the reader."
             (push next queue)))))
     (member to seen)))
 
+(defun clutch--architecture-check-file (file product)
+  "Check dependency references in FILE and package headers in PRODUCT modules."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (set-syntax-table emacs-lisp-mode-syntax-table)
+    (goto-char (point-min))
+    (let ((case-fold-search nil)
+          (header-end (save-excursion (search-forward ";;; Commentary:" nil t))))
+      (when product
+        (unless (looking-at ";;; [^\n]*lexical-binding: t;")
+          (error "%s: missing lexical-binding file header" file))
+        (unless (save-excursion
+                  (re-search-forward "^;; SPDX-License-Identifier: [^[:space:]]" header-end t))
+          (error "%s: missing SPDX license header" file))
+        (when (and (not (equal (file-name-nondirectory file) "clutch.el"))
+                   (re-search-forward "^;;+ \\(Author\\|Version\\|Package-Requires\\|URL\\):"
+                                      header-end t))
+          (error "%s:%d: package header belongs in clutch.el"
+                 file (line-number-at-pos))))
+      (goto-char (point-min))
+      (while (re-search-forward
+              (rx symbol-start
+                  (or (seq (or "mysql" "pgsql" "mongodb" "redis" "nerd-icons" "tramp-rpc")
+                           "--" (+ (or word (syntax symbol))))
+                      (seq "mongodb-" (or "wire" "bson" "params" "auth")))
+                  symbol-end)
+              nil t)
+        (unless (save-match-data
+                  (save-excursion (nth 8 (syntax-ppss (match-beginning 0)))))
+          (error "%s:%d: external private API %s"
+                 file (line-number-at-pos) (match-string 0)))))))
+
 (defun clutch--architecture-main ()
   "Run architecture checks and exit nonzero when a boundary is violated."
   (let* ((repo clutch--architecture-repo)
@@ -332,6 +364,9 @@ NODES names modules and DEPENDENCIES is the edge list from the reader."
           (clutch--architecture-root-state-forms
            (cdr (assoc "clutch" parsed))))
          errors)
+    (dolist (file files) (clutch--architecture-check-file file t))
+    (dolist (file (directory-files (expand-file-name "test" repo) t "\\.el\\'"))
+      (clutch--architecture-check-file file nil))
     (dolist (edge (sort (cl-delete-duplicates
                           (mapcar (lambda (dependency)
                                     (cons (nth 0 dependency) (nth 1 dependency)))

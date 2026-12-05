@@ -54,3 +54,7 @@ jobs:
 
       - name: Check architecture boundaries
         run: test/run-ci.sh architecture
+
+      - name: Check documentation references and configuration examples
+        if: matrix.emacs-version == '30.2'
+        run: test/run-ci.sh docs

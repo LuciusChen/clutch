@@ -1,0 +1,31 @@
+name: Published JDBC agent
+
+on:
+  pull_request:
+    paths:
+      - clutch-db-jdbc.el
+      - .github/workflows/agent-pin.yml
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: purcell/setup-emacs@master
+        with:
+          version: "30.2"
+      - name: Verify the release artifact with the client installer
+        run: |
+          emacs -Q --batch -L . -l clutch-db-jdbc \
+            --eval '(let ((clutch-jdbc-agent-dir (make-temp-file "clutch-pin-" t)))
+                      (unwind-protect
+                          (progn
+                            (cl-assert (stringp clutch-jdbc-agent-sha256))
+                            (clutch-jdbc-ensure-agent))
+                        (delete-directory clutch-jdbc-agent-dir t)))'

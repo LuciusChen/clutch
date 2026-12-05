@@ -47,31 +47,9 @@ Mutation identity must be stable across lookup, rendering, preview, and commit. 
 
 SQL mutation execution must bind values through the backend contract, including JDBC `execute-params`; readable previews may render literals, but preview formatting is not an execution fallback.
 
-## Architecture requirements
+## Architecture and compatibility
 
-[`docs/architecture.md`](docs/architecture.md) is the source of truth for current module ownership and dependency direction. [`AGENTS.md`](AGENTS.md) defines contributor guardrails and mandatory checks.
-
-The package entry point must remain a one-way composition root. Workflow modules depend on `clutch-backend.el`; backend adapters own database-specific integration; external protocol packages own wire protocols, authentication, sessions, and transport details.
-
-Connection identity, not a display label, owns connection-scoped lifetime. Mutable state and public options belong with the workflow that owns their lifecycle, except for a genuinely shared contract whose placement would otherwise create more glue than it removes.
-
-Mandatory dependencies must be represented by `require`; declarations are reserved for intentional lazy, optional, or cyclic boundaries. Architecture checks must reject stale declarations, dependency regressions, composition-root re-entry, and growth beyond the recorded graph budgets.
-
-Diagnostics must remain a leaf over the backend contract. It stores redacted problem provenance and must not depend on connection callbacks, UI state, protocol-private APIs, or the composition root.
-
-## Performance and reliability requirements
-
-- Interactive paths must avoid work proportional to the complete remote dataset when a bounded page, sample, or key snapshot is sufficient.
-- JDBC requests and responses must be framed incrementally, enforce configured bounds, and avoid per-row or per-chunk orchestration layers that do not remove measurable work.
-- Metadata work must not contend with foreground JDBC execution; reconnect and schema switching must preserve one coherent logical connection context.
-- Optional backend failures must surface at connection time with actionable errors and must not affect users of other backends.
-- Public workflows and architecture invariants require focused tests through real dispatch paths; tests must not grow by duplicating implementation-specific mock harnesses.
-
-## Compatibility and release requirements
-
-Clutch targets Emacs 29.1 or newer. The JDBC sidecar targets Java 17 or newer. Raising either baseline requires an explicit release note, documentation update, and design rationale.
-
-Changes to user-visible workflows, defaults, supported backends, public configuration, or dependencies must update `README.md` or the relevant guide under `docs/`, and `CHANGELOG.md`, in the same release change. The pinned JDBC agent version and SHA-256 must describe the exact published jar bytes.
+[Architecture](docs/architecture.md) describes ownership. The [package header](clutch.el), [JDBC setup guide](docs/jdbc-backend.md), and [CI workflow](.github/workflows/ci.yml) specify the supported runtime baselines. Raising a baseline requires an explicit release decision.
 
 ## Non-goals
 
@@ -81,7 +59,3 @@ Changes to user-visible workflows, defaults, supported backends, public configur
 - Pretending query-first JDBC integrations have core mutation support before their identity, dialect, and transaction contracts are verified.
 - Frameworks, registries, accessors, or state containers introduced only to improve a metric or hide a direct and stable dependency.
 - An AST-based SQL rewriter, for now. The top-level clause scanner, direct LIMIT/OFFSET pagination and conservative result capability checks cover the known WHERE, filter, count and pagination cases without making derived-table wrapping the default escape hatch; a full parser is reconsidered only if concrete rewrite bugs or optimization features justify its complexity.
-
-## Acceptance
-
-A release is acceptable when its documented workflows match executable behavior, all mandatory CI and architecture checks pass, external protocol boundaries remain intact, and no known user-visible regression is hidden by a fallback or by tests that bypass the public path.
