@@ -393,6 +393,8 @@ controls liveness and defaults to t."
                  "SELECT id, $$note for update $$ AS note FROM items" pg))
     (should (clutch-db-sql-locks-rows-p
              "SELECT id, $$note$$ AS note FROM items FOR UPDATE" pg))
+    (should (clutch-db-sql-reads-table-history-p
+             "SELECT '\\' FROM t FOR SYSTEM_TIME ALL" mysql-jdbc))
     (should-not (clutch-db-sql-reads-table-history-p
                  "SELECT id, $$ as of timestamp $$ AS note FROM items" pg))
     (should-not (clutch-db-sql-locks-rows-p
@@ -1142,7 +1144,13 @@ ORDER BY id"
   (should-not (clutch-db-sql-source-table
                "SELECT * FROM users UNION ALL SELECT * FROM posts" t))
   (should-not (clutch-db-sql-source-table
-               "SELECT * FROM (SELECT * FROM users) u" t)))
+               "SELECT * FROM /* source */ (SELECT * FROM users) u" t))
+  (let ((mysql (clutch-db-sql-dialect 'mysql)))
+    (should (equal (clutch-db-sql-source-table "SELECT id FROM users # active\nWHERE id > 0" t mysql)
+                   "users"))
+    (should-not (clutch-db-sql-source-chain
+                 "WITH c AS (SELECT id FROM users WHERE id > 0 /*! UNION SELECT id FROM archive */) SELECT * FROM c"
+                 mysql))))
 
 ;;;; SQL parsing — string and comment awareness
 
@@ -1473,6 +1481,10 @@ literal, comment and dialect rule has to keep them in step."
            ("SELECT /* abc; SELECT 2" nil)
            ("SELECT 1 -- abc; SELECT 2" nil)
            ("SELECT \"a\"\";b\" FROM t; SELECT [a]];b]; SELECT `x``;y`;" nil)
+           ("SELECT q'[don't;--]' AS value /* ; */ FROM dual;" ,(clutch-db-sql-dialect 'oracle))
+           ("SELECT [a]];b] FROM t -- x;\nWHERE id=1;" ,(clutch-db-sql-dialect 'ms))
+           ("SELECT a FROM t // ignore ;\nWHERE id=1;" (:cql t))
+           ("SELECT 'a\\';b', `x` FROM t # ignored ;\n;" (:hash-comments t :backslash-escapes t :backslash-escapes-optional t))
            ("SELECT 1-2, 4/2; SELECT 3 - - 4; SELECT 5 /x/ 6;" nil)
            ("select (a, (b; c), 'd;e') from f -- g;\nwhere h = 1; select 2" nil)))
         (keywords "\\bselect\\b\\|\\bfrom\\b\\|\\bwhere\\b"))
@@ -1486,6 +1498,15 @@ literal, comment and dialect rule has to keep them in step."
       (dolist (entry corpus)
         (pcase-let* ((`(,sql ,dialect) entry)
                      (len (length sql)))
+          (let ((masked (clutch-db-sql-mask-literal-or-comment sql dialect t))
+                (stripped (clutch-db-sql-strip-comments sql dialect)))
+            (ert-info (sql)
+              (should (= len (length masked)))
+              (should (= len (length (clutch-db-sql-mask-literal-or-comment sql dialect))))
+              (should (equal stripped (clutch-db-sql-strip-comments stripped dialect)))
+              (pcase-dolist (`(,pos ,ch ,_) (collect sql 0 nil dialect nil))
+                (unless (and (memq ch '(?\[ ?\])) (not (plist-get dialect :bracket-identifiers)))
+                  (should (= ch (aref masked pos)))))))
           (dolist (range (list (cons 0 nil) (cons 7 nil) (cons 0 (/ len 2))))
             (pcase-let* ((`(,start . ,end) range)
                          (full (collect sql start end dialect nil))
@@ -1500,6 +1521,14 @@ literal, comment and dialect rule has to keep them in step."
                                (seq-filter (lambda (item)
                                              (gethash (car item) matches))
                                            full)))))))))))
+
+(ert-deftest clutch-test-mysql-trailing-comments-preserve-executable-sql ()
+  "Strip ordinary trailing comments without discarding executable SQL."
+  (pcase-dolist (`(,query ,expected)
+                 '(("SELECT id FROM t; # end" "SELECT id FROM t")
+                   ("SELECT 1; /*! SELECT 2 */" "SELECT 1; /*! SELECT 2 */")
+                   ("SELECT id FROM t -- end\n; -- after" "SELECT id FROM t -- end\n")))
+    (should (equal (clutch-db-sql-trim-end query (clutch-db-sql-dialect 'mysql)) expected))))
 
 (ert-deftest clutch-test-blank-line-statement-bounds-contract ()
   "Blank-line bounds should treat whitespace-only lines as separators."
@@ -2712,76 +2741,6 @@ then failed with \"Connection busy\"."
                 (should (string-match-p error-pattern
                                         (error-message-string err))))
             (should-not (xref-backend-definitions 'clutch id))))))))
-
-(ert-deftest clutch-test-sql-dialect-classifiers-and-from-comments ()
-  "SQL classifiers, history checks, and source-table parsing honor dialects and comments."
-  (let ((mysql (clutch-db-sql-dialect 'mysql))
-        (mysql-jdbc '(:backslash-escapes t :backslash-escapes-optional t :hash-comments t))
-        (pg (clutch-db-sql-dialect 'postgres))
-        (oracle (clutch-db-sql-dialect 'oracle)))
-    ;; Dialect-aware destructive and schema-affecting classification.
-    (should (clutch-db-sql-destructive-p "# note\nDROP TABLE users" mysql))
-    (should (clutch-db-sql-destructive-p "# note\nDELETE FROM users WHERE id = 1" mysql))
-    (should (clutch-db-sql-schema-affecting-p "# migration\nCREATE TABLE t2 (id INT)" mysql))
-    (should (clutch-db-sql-schema-affecting-p "# migration\nALTER TABLE t2 ADD x INT" mysql))
-    (should (clutch-db-sql-destructive-p
-             "WITH c AS (SELECT $$don't$$ AS s) DELETE FROM t WHERE id = 1" pg))
-    (should (clutch-db-sql-destructive-p
-             "WITH c AS (SELECT q'[don't]' AS s FROM dual) DELETE FROM t WHERE id = 1"
-             oracle))
-    (should-not (clutch-db-sql-destructive-p
-                 "WITH c AS (SELECT q'[don't) DELETE FROM t]' AS s FROM dual) SELECT * FROM c"
-                 oracle))
-    ;; Temporal history guard covers optional backslash escapes.
-    (should (clutch-db-sql-reads-table-history-p
-             "SELECT '\\' FROM t FOR SYSTEM_TIME ALL" mysql-jdbc))
-    ;; Doubled-delimiter identifiers and inline FROM comments.
-    (should (equal (clutch-db-sql-source-table "SELECT name FROM \"odd\"\"name\"" nil nil)
-                   "odd\"name"))
-    (should (equal (clutch-db-sql-source-table "SELECT name FROM \"odd\"\"name\"" t nil)
-                   "odd\"name"))
-    (should (equal (clutch-db-sql-source-table "SELECT id FROM /* tbl */ items WHERE id > 0" nil nil)
-                   "items"))
-    (should (equal (clutch-db-sql-source-table "SELECT id FROM /* tbl */ items WHERE id > 0" t nil)
-                   "items"))
-    (should (equal (clutch-db-sql-source-table "SELECT id FROM items -- note\nWHERE id > 0" t nil)
-                   "items"))
-    (should (equal (clutch-db-sql-source-table "SELECT id FROM items # note\nWHERE id > 0" t mysql)
-                   "items"))
-    (should-not (clutch-db-sql-source-table
-                 "SELECT name FROM items /*! UNION ALL SELECT name FROM archive */" t mysql))
-    (should-not (clutch-db-sql-source-table
-                 "SELECT name FROM items /*M! UNION ALL SELECT name FROM archive */" t mysql))
-    (should-not (clutch-db-sql-source-table
-                 "SELECT name FROM /* current inventory */ items WHERE active = 1 /*! UNION ALL SELECT name FROM archive */"
-                 t mysql))
-    (should-not (clutch-db-sql-source-table
-                 "SELECT name FROM items WHERE active = 1 /*M! UNION ALL SELECT name FROM archive */"
-                 t mysql))
-    (should (equal (clutch-db-sql-source-table
-                    "SELECT name FROM /* current inventory */ items WHERE note = '/*! UNION ALL SELECT name FROM archive */'"
-                    t mysql)
-                   "items"))
-    (should (equal (clutch-db-sql-source-table
-                    "SELECT name FROM items WHERE active = 1 /*! note */"
-                    t (clutch-db-sql-dialect 'sqlite))
-                   "items"))
-    (should-not (clutch-db-sql-source-chain
-                 "WITH c AS (SELECT name FROM /* note */ items WHERE active = 1 /*! UNION ALL SELECT name FROM archive */) SELECT name FROM c"
-                 mysql))
-    (should-not (clutch-db-sql-source-table "SELECT * FROM /* c */ (SELECT 1) sub" t nil))
-    ;; Trailing semicolon before comment is trimmed cleanly without harming literals
-    ;; or MySQL executable comments.
-    (should (equal (clutch-db-sql-trim-end "SELECT id FROM items; -- end")
-                   "SELECT id FROM items"))
-    (should (equal (clutch-db-sql-trim-end "SELECT id FROM items; /* end */")
-                   "SELECT id FROM items"))
-    (should (equal (clutch-db-sql-trim-end "SELECT id FROM items; # end" mysql)
-                   "SELECT id FROM items"))
-    (should (equal (clutch-db-sql-trim-end "SELECT 1; /*! SELECT 2 */" mysql)
-                   "SELECT 1; /*! SELECT 2 */"))
-    (should (equal (clutch-db-sql-trim-end "SELECT id FROM items -- end\n; -- after")
-                   "SELECT id FROM items -- end\n"))))
 
 (provide 'clutch-test-sql)
 

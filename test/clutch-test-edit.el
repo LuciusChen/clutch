@@ -1927,17 +1927,18 @@ alias, quoted, qualified or through a CTE."
     (pcase-dolist (`(,query ,table)
                    '(("SELECT * FROM people" "people")
                      ("SELECT p.id, p.name FROM People p" "People")
-                     ("SELECT * FROM \"my people\"" "\"my people\"")
+                     ("SELECT * FROM /* inventory */ \"my\"\" people\" -- stock" "\"my\"\" people\"")
+                     ("SELECT name FROM people WHERE id > 0 /*! inventory */" "people")
                      ("SELECT * FROM aux.people" "aux.people")
                      ("WITH c AS (SELECT * FROM aux.people) SELECT * FROM c"
                       "aux.people")))
       (clutch-test--with-sqlite-result (conn result)
           '("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT)"
-            "CREATE TABLE \"my people\" (id INTEGER PRIMARY KEY, name TEXT)"
+            "CREATE TABLE \"my\"\" people\" (id INTEGER PRIMARY KEY, name TEXT)"
             "ATTACH DATABASE ':memory:' AS aux"
             "CREATE TABLE aux.people (id INTEGER PRIMARY KEY, name TEXT)"
             "INSERT INTO people VALUES (1, 'a'), (2, 'b')"
-            "INSERT INTO \"my people\" VALUES (1, 'a'), (2, 'b')"
+            "INSERT INTO \"my\"\" people\" VALUES (1, 'a'), (2, 'b')"
             "INSERT INTO aux.people VALUES (1, 'a'), (2, 'b')")
           query
         (let ((rows clutch--result-rows))
@@ -2057,56 +2058,40 @@ alias, quoted, qualified or through a CTE."
                              (clutch-result-insert--form-fields "audit" nil 0))
                      '("" "" "kept"))))))
 
-(ert-deftest clutch-test-delete-rows-rejects-staged-insert-and-preserves-null-pk ()
-  "Staging DELETE on a pending-insert row must never inject a [nil] identity."
-  (skip-unless (sqlite-available-p))
+(ert-deftest clutch-test-delete-a-selection-with-a-staged-insert ()
+  "Delete only selected stored rows; keep the draft insert and the unselected NULL key."
   (clutch-test--with-sqlite-result (conn result)
-      '("CREATE TABLE tpk (code TEXT PRIMARY KEY, name TEXT)"
-        "INSERT INTO tpk VALUES (NULL, 'keep-null'), ('k1', 'zeta')")
-      "SELECT code, name FROM tpk ORDER BY name"
-    (setq clutch--pending-inserts (list '(("code" . "k2") ("name" . "bob"))))
-    (clutch--render-result)
-    ;; Pressing `d` on the pending-insert row alone signals a clear error.
-    (clutch--goto-cell 2 0)
+      '("CREATE TABLE stock (code TEXT PRIMARY KEY, name TEXT)"
+        "INSERT INTO stock VALUES (NULL, 'keep'), ('k1', 'zeta')")
+      "SELECT code, name FROM stock WHERE name <> '' /*! inventory */ ORDER BY name"
+    (clutch-test--with-minibuffer-answers '("zeta") (clutch-result-filter))
+    (clutch-result-insert-row)
+    (with-current-buffer (window-buffer (selected-window))
+      (clutch-test--set-insert-field-value "code" "k2")
+      (clutch-test--set-insert-field-value "name" "bob")
+      (clutch-result-insert-stage))
+    (clutch--goto-cell 1 0)
     (let ((err (should-error (clutch-result-delete-rows) :type 'user-error)))
       (should (string-match-p "staged insert" (error-message-string err))))
-    (should-not clutch--pending-deletes)
-    ;; Region spanning a real row (row 1 = k1/zeta) and the pending-insert row
-    ;; stages only the real row.
-    (clutch--goto-cell 1 0)
+    (clutch--goto-cell 0 0)
+    (clutch-result-edit-cell)
+    (erase-buffer)
+    (insert "moved")
+    (clutch-result-edit-finish)
+    (clutch--goto-cell 0 0)
     (set-mark (point))
-    (clutch--goto-cell 2 0)
+    (clutch--goto-cell 1 0)
     (end-of-line)
     (let ((transient-mark-mode t))
       (activate-mark)
       (clutch-result-delete-rows))
-    (should (equal clutch--pending-deletes '(["k1"])))
-    ;; Submitting commits the insert and real delete without touching the NULL-PK row.
-    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+    (should (equal (mapcar (lambda (sql) (car (split-string sql)))
+                           (clutch-result--pending-sql-statements))
+                   '("INSERT" "DELETE")))
+    (cl-letf (((symbol-function 'yes-or-no-p) #'always))
       (clutch-result-submit))
-    (should (equal (clutch-db-result-rows
-                    (clutch-db-query conn "SELECT code, name FROM tpk ORDER BY name"))
-                   '(("k2" "bob") (nil "keep-null"))))))
-
-(ert-deftest clutch-test-edit-pk-and-delete-same-row-omits-conflicting-update ()
-  "Editing a row's primary key and staging DELETE on it must commit cleanly."
-  (skip-unless (sqlite-available-p))
-  (clutch-test--with-sqlite-result (conn result)
-      '("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"
-        "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
-      "SELECT id, name FROM items ORDER BY id"
-    (clutch-result--apply-edit 0 0 "10" (nth 0 (clutch--result-display-rows)) "1")
-    (clutch--goto-cell 0 0)
-    (clutch-result-delete-rows)
-    ;; Pending SQL emits only the DELETE, not an UPDATE that moves the PK first.
-    (let ((stmts (clutch-result--pending-sql-statements)))
-      (should (= (length stmts) 1))
-      (should (string-prefix-p "DELETE FROM " (car stmts))))
-    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
-      (clutch-result-submit))
-    (should (equal (clutch-db-result-rows
-                    (clutch-db-query conn "SELECT id, name FROM items ORDER BY id"))
-                   '((2 "beta"))))))
+    (should (equal (clutch-db-result-rows (clutch-db-query conn "SELECT * FROM stock ORDER BY name"))
+                   '(("k2" "bob") (nil "keep"))))))
 
 (provide 'clutch-test-edit)
 
