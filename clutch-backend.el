@@ -1472,30 +1472,24 @@ relations return nil.  The returned token preserves identifier quoting."
     (when from-pos
       (pcase-let* ((`(,start ,end)
                     (clutch-db-sql-from-body-range normalized from-pos dialect))
-                   (body (string-trim
-                          (clutch-db-sql-strip-comments
-                           (substring normalized start end) dialect))))
-        (when (or (not simple-only)
-                  (and (clutch-db-sql-starts-with-keyword-p
-                        normalized '("SELECT") dialect)
-                       (not (clutch-db-sql-has-executable-comment-p sql dialect))
-                       (not (string-prefix-p "(" body))
-                       (not (clutch-db-sql-top-level-comma-p
-                             normalized start end dialect))
-                       (not (clutch-db-sql-next-top-level-clause-position
-                             normalized 0 '("UNION" "INTERSECT" "EXCEPT")
-                             dialect))
-                       (not (let ((join-pos
-                                   (clutch-db-sql-find-top-level-clause
-                                    normalized "JOIN" start dialect)))
-                              (and join-pos (< join-pos end))))))
-          (if simple-only
-              (car (clutch-db-sql-from-body-parts body dialect))
+                   (body (substring normalized start end)))
+        (if simple-only
+            (when-let* ((table (car (clutch-db-sql-from-body-parts body dialect))))
+              (and (clutch-db-sql-starts-with-keyword-p normalized '("SELECT") dialect)
+                   (not (clutch-db-sql-has-executable-comment-p sql dialect))
+                   (not (clutch-db-sql-top-level-comma-p normalized start end dialect))
+                   (not (clutch-db-sql-next-top-level-clause-position
+                         normalized 0 '("UNION" "INTERSECT" "EXCEPT") dialect))
+                   (not (let ((join-pos (clutch-db-sql-find-top-level-clause
+                                         normalized "JOIN" start dialect)))
+                          (and join-pos (< join-pos end))))
+                   table))
+          (let ((clean (clutch-db-sql-strip-comments body dialect)))
             (when (string-match (concat "\\`[ \t\n\r]*\\("
                                         clutch-db-sql--table-token-pattern
                                         "\\)")
-                                body)
-              (match-string 1 body))))))))
+                                clean)
+              (match-string 1 clean))))))))
 
 (defun clutch-db-sql-source-table (sql &optional simple-only dialect)
   "Return the top-level source table name for SQL under DIALECT, or nil.
