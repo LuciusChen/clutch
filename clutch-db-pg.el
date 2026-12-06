@@ -380,10 +380,11 @@ transaction included, so a COMMIT tag committed the path."
        (clutch-db-pg--connection-client conn))
       'failed-transaction))
 
-(defun clutch-db-pg--transaction-control-query-p (sql)
-  "Return non-nil when SQL is explicit PostgreSQL transaction control."
+(defun clutch-db-pg--transaction-control-query-p (sql &optional dialect)
+  "Return non-nil when SQL is explicit PostgreSQL transaction control.
+DIALECT supplies lexical rules for comments when non-nil."
   (let ((case-fold-search t)
-        (trimmed (clutch-db-sql-strip-leading-comments sql)))
+        (trimmed (clutch-db-sql-strip-leading-comments sql dialect)))
     (string-match-p
      "\\`\\(?:BEGIN\\|START\\s-+TRANSACTION\\|COMMIT\\|END\\|ABORT\\|ROLLBACK\\|SAVEPOINT\\|RELEASE\\)\\b"
      trimmed)))
@@ -1743,12 +1744,13 @@ XTDB cannot mix queries and DML in a transaction.  A normal read stays
 outside one, so it cannot make the next write's transaction read-only.
 An ASSERT opens one too, since it guards the writes after it in the
 same transaction.  Explicit transaction control is left to SQL."
-  (when (and (clutch-db-pg--connection-manual-commit conn)
-             (or (clutch-db-sql-modifies-data-p sql)
-                 (clutch-db-sql-starts-with-keyword-p sql '("ASSERT")))
-             (not (clutch-db-pg--transaction-control-query-p sql))
-             (not (clutch-db-pg--tx-open-p conn)))
-    (clutch-db-pg--exec conn "BEGIN READ WRITE")))
+  (let ((dialect (clutch-db-connection-sql-dialect conn)))
+    (when (and (clutch-db-pg--connection-manual-commit conn)
+               (or (clutch-db-sql-modifies-data-p sql dialect)
+                   (clutch-db-sql-starts-with-keyword-p sql '("ASSERT") dialect))
+               (not (clutch-db-pg--transaction-control-query-p sql dialect))
+               (not (clutch-db-pg--tx-open-p conn)))
+      (clutch-db-pg--exec conn "BEGIN READ WRITE"))))
 
 (cl-defmethod clutch-db-busy-p ((conn clutch-db-pg--xtdb-connection))
   "Return non-nil when metadata must wait for XTDB CONN.

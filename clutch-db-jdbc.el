@@ -2035,7 +2035,7 @@ Other databases use SQL:2011 OFFSET/FETCH (Oracle 12c+, SQL Server
      ((clutch-db-sql-has-top-level-row-limit-p base-sql dialect)
       base-sql)
      (t
-      (let* ((trimmed (clutch-db-sql-trim-end base-sql))
+      (let* ((trimmed (clutch-db-sql-trim-end base-sql dialect))
              (has-user-order-by
               (clutch-db-sql-find-top-level-clause trimmed "ORDER\\s-+BY" nil dialect))
              (sortable-sql (if order-by

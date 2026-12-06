@@ -4366,6 +4366,52 @@ stream that wrote each small part, one per network read, was slow."
       (when (buffer-live-p result-buf) (kill-buffer result-buf))
       (when (buffer-live-p repl-buf) (kill-buffer repl-buf)))))
 
+(ert-deftest clutch-test-confirm-query-execution-honors-buffer-sql-dialect ()
+  "Destructive query confirmation must honor MySQL, PostgreSQL, and Oracle dialects."
+  (with-temp-buffer
+    (clutch-mode)
+    (dolist (case (list
+                   (list "mysql-hash-drop" (clutch-db-sql-dialect 'mysql)
+                         "# cleanup\nDROP TABLE users" 'yes-or-no)
+                   (list "mysql-hash-delete-where" (clutch-db-sql-dialect 'mysql)
+                         "# cleanup\nDELETE FROM users WHERE id = 1" 'yes-or-no)
+                   (list "pg-dollar-cte-delete" (clutch-db-sql-dialect 'postgres)
+                         "WITH c AS (SELECT $$don't$$ AS s) DELETE FROM users WHERE id = 1"
+                         'yes-or-no)
+                   (list "oracle-q-cte-delete" (clutch-db-sql-dialect 'oracle)
+                         "WITH c AS (SELECT q'[don't]' AS s FROM dual) DELETE FROM users WHERE id = 1"
+                         'yes-or-no)
+                   (list "oracle-q-select-not-destructive" (clutch-db-sql-dialect 'oracle)
+                         "WITH c AS (SELECT q'[don't) DELETE FROM users]' AS s FROM dual) SELECT * FROM c"
+                         nil)))
+      (pcase-let ((`(,label ,dialect ,sql ,expected) case))
+        (ert-info ((format "case: %s" label))
+          (let (prompted)
+            (cl-letf (((symbol-function 'clutch--buffer-sql-dialect) (lambda () dialect))
+                      ((symbol-function 'yes-or-no-p) (lambda (_) (setq prompted 'yes-or-no) t))
+                      ((symbol-function 'read-string) (lambda (&rest _) (setq prompted 'typed) "YES")))
+              (clutch--confirm-query-execution sql))
+            (should (eq prompted expected))))))))
+
+(ert-deftest clutch-test-row-identity-executable-comments-follow-dialect ()
+  "MySQL executable comments keep raw SQL; non-MySQL dialects stay editable."
+  (let ((leading-sql "/*! SELECT name FROM archive UNION ALL */ SELECT name FROM /* inventory */ items LIMIT 10")
+        (sqlite-sql "SELECT name FROM items WHERE active = 1 /*! note */"))
+    (cl-letf (((symbol-function 'clutch-db-row-identity-candidates)
+               (lambda (&rest _)
+                 (list (list :kind 'primary-key :name "PRIMARY" :columns '("id")))))
+              ((symbol-function 'clutch-db-escape-identifier)
+               (lambda (_conn name) (format "\"%s\"" name))))
+      (cl-letf (((symbol-function 'clutch-db-connection-sql-dialect)
+                 (lambda (_) (clutch-db-sql-dialect 'mysql))))
+        (let ((prep (clutch--prepare-row-identity-query 'mysql-conn leading-sql)))
+          (should-not (plist-get prep :augmented))
+          (should (equal (plist-get prep :sql) leading-sql))))
+      (cl-letf (((symbol-function 'clutch-db-connection-sql-dialect)
+                 (lambda (_) (clutch-db-sql-dialect 'sqlite))))
+        (let ((prep (clutch--prepare-row-identity-query 'sqlite-conn sqlite-sql)))
+          (should (plist-get prep :augmented)))))))
+
 (provide 'clutch-test-query)
 
 ;;; clutch-test-query.el ends here

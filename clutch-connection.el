@@ -413,8 +413,8 @@ Emacs adds a numeric suffix when another session already uses NAME."
 
 ;;;; SQL helpers for transaction state
 
-(defun clutch--transaction-end-query-p (sql)
-  "Return non-nil when SQL ends the current transaction.
+(defun clutch--transaction-end-query-p (sql &optional dialect)
+  "Return non-nil when SQL ends the current transaction under DIALECT.
 That is a COMMIT, or a ROLLBACK of the whole transaction: ROLLBACK [WORK]
 [AND [NO] CHAIN] [[NO] RELEASE], or ROLLBACK TRANSACTION or TRAN [AND [NO]
 CHAIN].  A rollback to a savepoint keeps the work done before it, and so
@@ -422,28 +422,31 @@ may SQL Server's ROLLBACK TRANSACTION with a name, which can name a
 savepoint, even one called CHAIN.  SQL holds that statement alone: the
 REPL sends several typed at once, and in COMMIT; BEGIN; INSERT the last
 transaction is still open."
-  (let ((keyword (clutch-db-sql-leading-keyword sql)))
+  (let ((keyword (clutch-db-sql-leading-keyword sql dialect)))
     (and (member keyword '("COMMIT" "END" "ABORT" "ROLLBACK"))
          (cl-every (lambda (pos)
                      (string-empty-p
                       (clutch-db-sql-strip-leading-comments
-                       (substring sql (1+ pos)))))
-                   (clutch-db-sql-statement-breaks sql))
+                       (substring sql (1+ pos)) dialect)))
+                   (clutch-db-sql-statement-breaks sql dialect))
          (pcase keyword
            ((or "COMMIT" "END" "ABORT") t)
            ("ROLLBACK"
             (let* ((case-fold-search t)
                    (space "[ \t\n\r\f]+")
                    (chain (concat "\\(?:" space "AND\\(?:" space "NO\\)?"
-                                  space "CHAIN\\)?")))
+                                  space "CHAIN\\)?"))
+                   (cleaned (string-trim
+                             (clutch-db-sql-trim-end
+                              (clutch-db-sql-strip-comments sql dialect)
+                              dialect))))
               (string-match-p
                (concat "\\`ROLLBACK\\(?:"
                        "\\(?:" space "WORK\\)?" chain
                        "\\(?:\\(?:" space "NO\\)?" space "RELEASE\\)?"
                        "\\|" space "TRAN\\(?:SACTION\\)?" chain
                        "\\)\\'")
-               (clutch-db-sql-trim-end
-                (clutch-db-sql-strip-leading-comments sql)))))))))
+               cleaned)))))))
 
 ;;;; Transaction state
 
@@ -647,30 +650,31 @@ inside one marks it dirty, in either commit mode, as a typed BEGIN can
 open one in Auto mode.  Only a report of none open, or SQL that ended the
 transaction and chained a new one, clears it.  Elsewhere SQL marks and
 clears it in Manual mode only."
-  (pcase (clutch-db-transaction-open-p conn)
-    ('unknown
-     (when (clutch-db-manual-commit-p conn)
-       (cond
-        ((clutch--transaction-end-query-p sql)
-         (clutch--clear-tx-state conn))
-        ((clutch-db-sql-schema-affecting-p sql)
-         (pcase (clutch-db-schema-transaction-effect conn sql)
-           ('dirty (clutch--set-tx-dirty conn))
-           ('clear (clutch--clear-tx-state conn))))
-        ((clutch-db-sql-modifies-data-p sql)
-         (clutch--set-tx-dirty conn)))))
-    ('nil
-     (when (clutch--tx-dirty-p conn)
-       (clutch--clear-tx-state conn)))
-    (_
-     (cond
-      ((clutch--transaction-end-query-p sql)
+  (let ((dialect (clutch-db-connection-sql-dialect conn)))
+    (pcase (clutch-db-transaction-open-p conn)
+      ('unknown
+       (when (clutch-db-manual-commit-p conn)
+         (cond
+          ((clutch--transaction-end-query-p sql dialect)
+           (clutch--clear-tx-state conn))
+          ((clutch-db-sql-schema-affecting-p sql dialect)
+           (pcase (clutch-db-schema-transaction-effect conn sql)
+             ('dirty (clutch--set-tx-dirty conn))
+             ('clear (clutch--clear-tx-state conn))))
+          ((clutch-db-sql-modifies-data-p sql dialect)
+           (clutch--set-tx-dirty conn)))))
+      ('nil
        (when (clutch--tx-dirty-p conn)
          (clutch--clear-tx-state conn)))
-      ((if (clutch-db-sql-schema-affecting-p sql)
-           (eq (clutch-db-schema-transaction-effect conn sql) 'dirty)
-         (clutch-db-sql-modifies-data-p sql))
-       (clutch--set-tx-dirty conn))))))
+      (_
+       (cond
+        ((clutch--transaction-end-query-p sql dialect)
+         (when (clutch--tx-dirty-p conn)
+           (clutch--clear-tx-state conn)))
+        ((if (clutch-db-sql-schema-affecting-p sql dialect)
+             (eq (clutch-db-schema-transaction-effect conn sql) 'dirty)
+           (clutch-db-sql-modifies-data-p sql dialect))
+         (clutch--set-tx-dirty conn)))))))
 
 (defvar clutch--running-queries (make-hash-table :test 'eq)
   "Statements in flight, keyed by connection.
@@ -2720,19 +2724,24 @@ of CONN's metadata, as `clutch-db-metadata-scope' gives it."
 (defun clutch--table-definitions-changed-p (conn sql)
   "Record successful SQL on CONN and return whether its definitions changed.
 On backends without transaction status, DDL may still be rolled back."
-  (cond
-   ((clutch-db-sql-schema-affecting-p sql)
-    (if (and (clutch-db-transaction-open-p conn)
-             (not (eq (clutch-db-schema-transaction-effect conn sql) 'clear)))
-        (puthash conn t clutch--transactional-ddl)
-      (remhash conn clutch--transactional-ddl))
-    t)
-   ((gethash conn clutch--transactional-ddl)
-    (if (or (not (clutch-db-transaction-open-p conn))
-            (clutch--transaction-end-query-p sql))
-        (progn (remhash conn clutch--transactional-ddl) t)
-      ;; A savepoint can undo DDL and leave earlier DDL pending.
-      (equal (clutch-db-sql-leading-keyword sql) "ROLLBACK")))))
+  (let* ((trimmed (clutch-db-sql-strip-leading-comments sql))
+         (dialect (and (or (string-prefix-p "#" trimmed)
+                           (string-prefix-p "//" trimmed)
+                           (gethash conn clutch--transactional-ddl))
+                       (clutch-db-connection-sql-dialect conn))))
+    (cond
+     ((clutch-db-sql-schema-affecting-p sql dialect)
+      (if (and (clutch-db-transaction-open-p conn)
+               (not (eq (clutch-db-schema-transaction-effect conn sql) 'clear)))
+          (puthash conn t clutch--transactional-ddl)
+        (remhash conn clutch--transactional-ddl))
+      t)
+     ((gethash conn clutch--transactional-ddl)
+      (if (or (not (clutch-db-transaction-open-p conn))
+              (clutch--transaction-end-query-p sql dialect))
+          (progn (remhash conn clutch--transactional-ddl) t)
+        ;; A savepoint can undo DDL and leave earlier DDL pending.
+        (equal (clutch-db-sql-leading-keyword sql dialect) "ROLLBACK"))))))
 
 (defun clutch--sync-statement-metadata (conn sql before &optional moved)
   "Save CONN's final namespace before refreshing affected metadata.

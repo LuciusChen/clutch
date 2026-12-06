@@ -92,6 +92,7 @@
 (require 'clutch-test-query)
 (require 'clutch-test-viz)
 (require 'clutch-test-er)
+(require 'clutch-test-properties)
 (require 'clutch-document)
 
 ;;;; Test backend matrix

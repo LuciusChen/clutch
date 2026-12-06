@@ -4312,4 +4312,45 @@ them in place."
       (kill-buffer query-buf)
       (kill-buffer other-buf))))
 
+(ert-deftest clutch-test-tx-state-and-ddl-honor-dialect-and-rollback-comments ()
+  "Transaction state and DDL invalidation honor SQL dialects and comments."
+  (let ((mysql (clutch-db-sql-dialect 'mysql))
+        (pg (clutch-db-sql-dialect 'postgres))
+        (oracle (clutch-db-sql-dialect 'oracle)))
+    ;; ROLLBACK with trailing/inline comments ends the transaction, while
+    ;; ROLLBACK TRANSACTION with a quoted savepoint name does not.
+    (should (clutch--transaction-end-query-p "ROLLBACK -- undo"))
+    (should (clutch--transaction-end-query-p "ROLLBACK; -- undo"))
+    (should (clutch--transaction-end-query-p "ROLLBACK /* note */ WORK; -- undo"))
+    (should-not (clutch--transaction-end-query-p "ROLLBACK TRANSACTION \"chain\" -- undo"))
+    (should (clutch--transaction-end-query-p "# done\nCOMMIT" mysql))
+    ;; Manual-mode transaction tracking across dialects.
+    (let ((clutch--tx-state-cache (make-hash-table :test 'eq))
+          (clutch--transactional-ddl (make-hash-table :test 'eq))
+          (conn (make-clutch-test-conn :commit-mode 'manual)))
+      (cl-letf (((symbol-function 'clutch-db-manual-commit-p) (lambda (_) t))
+                ((symbol-function 'clutch-db-transaction-open-p) (lambda (_) 'unknown))
+                ((symbol-function 'clutch-db-connection-sql-dialect) (lambda (_) mysql))
+                ((symbol-function 'clutch-db-schema-transaction-effect) (lambda (_ _) 'clear)))
+        (puthash conn 'dirty clutch--tx-state-cache)
+        (clutch--record-tx-state-after-query conn "# done\nCOMMIT")
+        (should-not (clutch--tx-state conn))
+        (puthash conn 'dirty clutch--tx-state-cache)
+        (clutch--record-tx-state-after-query conn "# migration\nCREATE TABLE t (id INT)")
+        (should-not (clutch--tx-state conn))
+        (should (clutch--table-definitions-changed-p conn "# migration\nCREATE TABLE t (id INT)")))
+      (cl-letf (((symbol-function 'clutch-db-manual-commit-p) (lambda (_) t))
+                ((symbol-function 'clutch-db-transaction-open-p) (lambda (_) t))
+                ((symbol-function 'clutch-db-connection-sql-dialect) (lambda (_) pg)))
+        (clutch--record-tx-state-after-query
+         conn "WITH c AS (SELECT $$don't$$ AS s) UPDATE t SET a = 1")
+        (should (eq (clutch--tx-state conn) 'dirty)))
+      (clrhash clutch--tx-state-cache)
+      (cl-letf (((symbol-function 'clutch-db-manual-commit-p) (lambda (_) t))
+                ((symbol-function 'clutch-db-transaction-open-p) (lambda (_) 'unknown))
+                ((symbol-function 'clutch-db-connection-sql-dialect) (lambda (_) oracle)))
+        (clutch--record-tx-state-after-query
+         conn "WITH c AS (SELECT q'[don't]' AS s FROM dual) UPDATE t SET a = 1")
+        (should (eq (clutch--tx-state conn) 'dirty))))))
+
 ;;; clutch-test-connection.el ends here
