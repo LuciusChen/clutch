@@ -1495,13 +1495,21 @@ Staged statements do not publish it before their batch succeeds."
                   (transactional-ddl "CREATE TABLE demo (id int)" dirty nil dirty)
                   (autocommit-ddl "CREATE TABLE demo (id int)" clear t nil)
                   (commit "COMMIT" nil t nil)
+                  (mysql-commit "# done\nCOMMIT" nil t nil nil mysql)
+                  (rollback "ROLLBACK -- undo" nil t nil)
+                  (rollback-semicolon "ROLLBACK; -- undo" nil t nil)
+                  (rollback-work "ROLLBACK /* note */ WORK; -- undo" nil t nil)
+                  (savepoint "ROLLBACK TRANSACTION \"chain\" -- undo" nil t dirty)
+                  (mysql-ddl "# migration\nCREATE TABLE demo (id int)" clear t nil nil mysql)
+                  (oracle-dml "WITH c AS (SELECT q'[don't]' FROM dual) UPDATE demo SET x = 1"
+                              nil nil dirty nil oracle)
                   (unknown-ddl "ALTER TABLE demo ADD x NUMBER" nil t dirty)
                   (deferred-dml "UPDATE demo SET x = 1" nil nil nil t)))
-    (pcase-let ((`(,label ,sql ,schema-effect ,initial-dirty ,expected ,defer)
-                 case))
+    (seq-let (label sql schema-effect initial-dirty expected defer backend) case
       (ert-info ((format "case: %s" label))
         (let ((clutch--tx-state-cache (make-hash-table :test 'eq))
-              (conn (make-clutch-test-conn :commit-mode 'manual)))
+              (clutch--transactional-ddl (make-hash-table :test 'eq))
+              (conn (make-clutch-test-conn :commit-mode 'manual :backend backend)))
           (when initial-dirty
             (puthash conn 'dirty clutch--tx-state-cache))
           (cl-letf (((symbol-function 'clutch-db-query)
@@ -1509,6 +1517,8 @@ Staged statements do not publish it before their batch succeeds."
                     ((symbol-function 'clutch-db-schema-transaction-effect)
                      (lambda (_conn _sql) schema-effect)))
             (clutch--run-db-query conn sql nil defer)
+            (when schema-effect
+              (should (clutch--table-definitions-changed-p conn sql)))
             (should (eq (clutch--tx-state conn) expected))))))))
 
 (ert-deftest clutch-test-transaction-state-follows-the-server-report ()
@@ -1518,7 +1528,7 @@ of an INSERT before it, and in Auto mode a typed BEGIN and INSERT were not
 recorded at all, so a disconnect lost the work without asking.  SQL that
 writes inside a transaction the server reports open marks it; only a
 report of none open clears it."
-  (pcase-dolist (`(,label ,manual ,ddl-effect ,steps ,state)
+  (pcase-dolist (`(,label ,manual ,ddl-effect ,steps ,state ,backend)
                  '(("Manual, DDL that commits nothing" t clear
                     (("INSERT INTO t VALUES (1)" t)
                      ("CREATE TEMPORARY TABLE x (id int)" t))
@@ -1530,6 +1540,8 @@ report of none open clears it."
                    ("Manual, DDL inside the transaction" t dirty
                     (("CREATE TABLE x (id int)" t))
                     dirty)
+                   ("Manual, a PostgreSQL write after a dollar-quoted CTE" t nil
+                    (("WITH c AS (SELECT $$don't$$) UPDATE demo SET x = 1" t)) dirty pg)
                    ("Manual, a read in the open transaction" t clear
                     (("SELECT 1" t))
                     nil)
@@ -1558,7 +1570,7 @@ report of none open clears it."
     (ert-info (label)
       (let ((clutch--tx-state-cache (make-hash-table :test 'eq))
             (clutch--running-queries (make-hash-table :test 'eq))
-            (conn (make-clutch-test-conn :commit-mode (if manual 'manual 'auto)))
+            (conn (make-clutch-test-conn :backend backend :commit-mode (if manual 'manual 'auto)))
             open
             (remaining steps))
         (cl-letf (((symbol-function 'clutch-db-transaction-open-p)

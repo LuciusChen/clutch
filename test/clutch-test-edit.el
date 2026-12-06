@@ -1927,17 +1927,18 @@ alias, quoted, qualified or through a CTE."
     (pcase-dolist (`(,query ,table)
                    '(("SELECT * FROM people" "people")
                      ("SELECT p.id, p.name FROM People p" "People")
-                     ("SELECT * FROM \"my people\"" "\"my people\"")
+                     ("SELECT * FROM /* inventory */ \"my\"\" people\" -- stock" "\"my\"\" people\"")
+                     ("SELECT name FROM people WHERE id > 0 /*! inventory */" "people")
                      ("SELECT * FROM aux.people" "aux.people")
                      ("WITH c AS (SELECT * FROM aux.people) SELECT * FROM c"
                       "aux.people")))
       (clutch-test--with-sqlite-result (conn result)
           '("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT)"
-            "CREATE TABLE \"my people\" (id INTEGER PRIMARY KEY, name TEXT)"
+            "CREATE TABLE \"my\"\" people\" (id INTEGER PRIMARY KEY, name TEXT)"
             "ATTACH DATABASE ':memory:' AS aux"
             "CREATE TABLE aux.people (id INTEGER PRIMARY KEY, name TEXT)"
             "INSERT INTO people VALUES (1, 'a'), (2, 'b')"
-            "INSERT INTO \"my people\" VALUES (1, 'a'), (2, 'b')"
+            "INSERT INTO \"my\"\" people\" VALUES (1, 'a'), (2, 'b')"
             "INSERT INTO aux.people VALUES (1, 'a'), (2, 'b')")
           query
         (let ((rows clutch--result-rows))
@@ -2056,6 +2057,41 @@ alias, quoted, qualified or through a CTE."
       (should (equal (mapcar (lambda (field) (plist-get field :value))
                              (clutch-result-insert--form-fields "audit" nil 0))
                      '("" "" "kept"))))))
+
+(ert-deftest clutch-test-delete-a-selection-with-a-staged-insert ()
+  "Delete only selected stored rows; keep the draft insert and the unselected NULL key."
+  (clutch-test--with-sqlite-result (conn result)
+      '("CREATE TABLE stock (code TEXT PRIMARY KEY, name TEXT)"
+        "INSERT INTO stock VALUES (NULL, 'keep'), ('k1', 'zeta')")
+      "SELECT code, name FROM stock WHERE name <> '' /*! inventory */ ORDER BY name"
+    (clutch-test--with-minibuffer-answers '("zeta") (clutch-result-filter))
+    (clutch-result-insert-row)
+    (with-current-buffer (window-buffer (selected-window))
+      (clutch-test--set-insert-field-value "code" "k2")
+      (clutch-test--set-insert-field-value "name" "bob")
+      (clutch-result-insert-stage))
+    (clutch--goto-cell 1 0)
+    (let ((err (should-error (clutch-result-delete-rows) :type 'user-error)))
+      (should (string-match-p "staged insert" (error-message-string err))))
+    (clutch--goto-cell 0 0)
+    (clutch-result-edit-cell)
+    (erase-buffer)
+    (insert "moved")
+    (clutch-result-edit-finish)
+    (clutch--goto-cell 0 0)
+    (set-mark (point))
+    (clutch--goto-cell 1 0)
+    (end-of-line)
+    (let ((transient-mark-mode t))
+      (activate-mark)
+      (clutch-result-delete-rows))
+    (should (equal (mapcar (lambda (sql) (car (split-string sql)))
+                           (clutch-result--pending-sql-statements))
+                   '("INSERT" "DELETE")))
+    (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+      (clutch-result-submit))
+    (should (equal (clutch-db-result-rows (clutch-db-query conn "SELECT * FROM stock ORDER BY name"))
+                   '(("k2" "bob") (nil "keep"))))))
 
 (provide 'clutch-test-edit)
 

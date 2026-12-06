@@ -393,6 +393,8 @@ controls liveness and defaults to t."
                  "SELECT id, $$note for update $$ AS note FROM items" pg))
     (should (clutch-db-sql-locks-rows-p
              "SELECT id, $$note$$ AS note FROM items FOR UPDATE" pg))
+    (should (clutch-db-sql-reads-table-history-p
+             "SELECT '\\' FROM t FOR SYSTEM_TIME ALL" mysql-jdbc))
     (should-not (clutch-db-sql-reads-table-history-p
                  "SELECT id, $$ as of timestamp $$ AS note FROM items" pg))
     (should-not (clutch-db-sql-locks-rows-p
@@ -1142,7 +1144,13 @@ ORDER BY id"
   (should-not (clutch-db-sql-source-table
                "SELECT * FROM users UNION ALL SELECT * FROM posts" t))
   (should-not (clutch-db-sql-source-table
-               "SELECT * FROM (SELECT * FROM users) u" t)))
+               "SELECT * FROM /* source */ (SELECT * FROM users) u" t))
+  (let ((mysql (clutch-db-sql-dialect 'mysql)))
+    (should (equal (clutch-db-sql-source-table "SELECT id FROM users # active\nWHERE id > 0" t mysql)
+                   "users"))
+    (should-not (clutch-db-sql-source-chain
+                 "WITH c AS (SELECT id FROM users WHERE id > 0 /*! UNION SELECT id FROM archive */) SELECT * FROM c"
+                 mysql))))
 
 ;;;; SQL parsing — string and comment awareness
 
@@ -1473,6 +1481,10 @@ literal, comment and dialect rule has to keep them in step."
            ("SELECT /* abc; SELECT 2" nil)
            ("SELECT 1 -- abc; SELECT 2" nil)
            ("SELECT \"a\"\";b\" FROM t; SELECT [a]];b]; SELECT `x``;y`;" nil)
+           ("SELECT q'[don't;--]' AS value /* ; */ FROM dual;" ,(clutch-db-sql-dialect 'oracle))
+           ("SELECT [a]];b] FROM t -- x;\nWHERE id=1;" ,(clutch-db-sql-dialect 'ms))
+           ("SELECT a FROM t // ignore ;\nWHERE id=1;" (:cql t))
+           ("SELECT 'a\\';b', `x` FROM t # ignored ;\n;" (:hash-comments t :backslash-escapes t :backslash-escapes-optional t))
            ("SELECT 1-2, 4/2; SELECT 3 - - 4; SELECT 5 /x/ 6;" nil)
            ("select (a, (b; c), 'd;e') from f -- g;\nwhere h = 1; select 2" nil)))
         (keywords "\\bselect\\b\\|\\bfrom\\b\\|\\bwhere\\b"))
@@ -1486,6 +1498,15 @@ literal, comment and dialect rule has to keep them in step."
       (dolist (entry corpus)
         (pcase-let* ((`(,sql ,dialect) entry)
                      (len (length sql)))
+          (let ((masked (clutch-db-sql-mask-literal-or-comment sql dialect t))
+                (stripped (clutch-db-sql-strip-comments sql dialect)))
+            (ert-info (sql)
+              (should (= len (length masked)))
+              (should (= len (length (clutch-db-sql-mask-literal-or-comment sql dialect))))
+              (should (equal stripped (clutch-db-sql-strip-comments stripped dialect)))
+              (pcase-dolist (`(,pos ,ch ,_) (collect sql 0 nil dialect nil))
+                (unless (and (memq ch '(?\[ ?\])) (not (plist-get dialect :bracket-identifiers)))
+                  (should (= ch (aref masked pos)))))))
           (dolist (range (list (cons 0 nil) (cons 7 nil) (cons 0 (/ len 2))))
             (pcase-let* ((`(,start . ,end) range)
                          (full (collect sql start end dialect nil))
@@ -1500,6 +1521,14 @@ literal, comment and dialect rule has to keep them in step."
                                (seq-filter (lambda (item)
                                              (gethash (car item) matches))
                                            full)))))))))))
+
+(ert-deftest clutch-test-mysql-trailing-comments-preserve-executable-sql ()
+  "Strip ordinary trailing comments without discarding executable SQL."
+  (pcase-dolist (`(,query ,expected)
+                 '(("SELECT id FROM t; # end" "SELECT id FROM t")
+                   ("SELECT 1; /*! SELECT 2 */" "SELECT 1; /*! SELECT 2 */")
+                   ("SELECT id FROM t -- end\n; -- after" "SELECT id FROM t -- end\n")))
+    (should (equal (clutch-db-sql-trim-end query (clutch-db-sql-dialect 'mysql)) expected))))
 
 (ert-deftest clutch-test-blank-line-statement-bounds-contract ()
   "Blank-line bounds should treat whitespace-only lines as separators."

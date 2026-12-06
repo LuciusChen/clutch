@@ -1526,6 +1526,11 @@ asks as a plain DELETE does."
   (dolist (case
            '((typed "UPDATE users SET x=1" ("NO") 0 cancelled)
              (typed "UPDATE users SET x=1" ("YES") 0 nil)
+             (typed "# cleanup\nDROP TABLE users" () 1 nil mysql)
+             (typed "# cleanup\nDELETE FROM users WHERE id = 1" () 1 nil mysql)
+             (typed "WITH c AS (SELECT $$don't$$) DELETE FROM users WHERE id = 1" () 1 nil postgres)
+             (typed "WITH c AS (SELECT q'[don't]' FROM dual) DELETE FROM users WHERE id = 1" () 1 nil oracle)
+             (typed "WITH c AS (SELECT q'[don't) DELETE FROM users]' FROM dual) SELECT * FROM c" () 0 nil oracle)
              (typed "TRUNCATE TABLE users" ("YES") 0 nil)
              (yes-or-no "TRUNCATE TABLE users" () 1 nil)
              (nil "TRUNCATE TABLE users" () 0 nil)
@@ -1537,9 +1542,10 @@ asks as a plain DELETE does."
                     () 1 nil)
              (typed "WITH i AS (INSERT INTO users VALUES (1) RETURNING id) SELECT * FROM i"
                     () 0 nil)))
-    (pcase-let ((`(,policy ,sql ,typed ,simple ,cancelled) case))
+    (seq-let (policy sql typed simple cancelled product) case
       (ert-info ((format "%s policy, answers %S: %s" policy typed sql))
-        (let ((clutch-high-risk-query-confirmation policy)
+        (let ((clutch--conn-sql-product product)
+              (clutch-high-risk-query-confirmation policy)
               (asked 0))
           (cl-letf (((symbol-function 'yes-or-no-p)
                      (lambda (&rest _args) (cl-incf asked) t)))
@@ -3614,7 +3620,7 @@ there, and the result keeps its rows and its unknown total."
           (let ((comment-before-from
                  "SELECT 1 AS marker # loaded into the report\nFROM page_probe")
                 (literal-hash
-                 "SELECT title, CONCAT('#', id) AS ticket FROM tickets ORDER BY id")
+                 "SELECT title, CONCAT('#', id) AS ticket FROM tickets WHERE title <> '/*! note */' ORDER BY id")
                 (clutch--row-identity-cache (make-hash-table :test 'eq))
                 (clutch-result-max-rows 10)
                 sent-pair)
@@ -3646,11 +3652,18 @@ there, and the result keeps its rows and its unknown total."
                              (concat comment-before-from " LIMIT 11 OFFSET 0")))
               (with-current-buffer result-buf
                 (should (equal clutch--result-rows '((1) (1) (1)))))
+              (dolist (sql '("/*! SELECT marker FROM archive UNION ALL */ SELECT marker FROM page_probe LIMIT 10"
+                             "SELECT marker FROM /* current */ page_probe WHERE id > 0 /*M! UNION SELECT id FROM archive */ LIMIT 10"))
+                (with-current-buffer console
+                  (clutch--execute sql)
+                  (clutch-test--await-queries))
+                (should (equal (car sent-pair) sql)))
               (with-current-buffer console
                 (clutch--execute literal-hash)
                 (clutch-test--await-queries))
               (should (string-match-p
-                       "AS \"clutch__rid_0\" FROM tickets ORDER BY id\n? LIMIT 11 OFFSET 0\\'"
+                       (concat (regexp-quote "AS \"clutch__rid_0\" FROM tickets WHERE title <> '/*! note */' ORDER BY id")
+                               "\n? LIMIT 11 OFFSET 0\\'")
                        (car sent-pair)))
               (with-current-buffer result-buf
                 (should clutch--row-identity)

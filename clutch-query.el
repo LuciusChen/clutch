@@ -654,7 +654,8 @@ so characters such as `#' or `--' inside quotes do not disable editing."
 DIALECT supplies lexical rules for literals and comments."
   (pcase-let* ((`(,start ,end)
                 (clutch-db-sql-from-body-range sql from-pos dialect))
-               (parts (clutch-db-sql-from-body-parts (substring sql start end))))
+               (parts (clutch-db-sql-from-body-parts
+                       (substring sql start end) dialect)))
     (when parts
       (if (cadr parts) (list (cadr parts))
         (list (clutch-db-sql-table-qualifier (car parts)) (car parts))))))
@@ -665,7 +666,7 @@ DIALECT supplies lexical rules for literals and comments."
 CONN supplies identifier escaping for the hidden aliases and DIALECT
 supplies lexical rules when non-nil."
   (let* ((dialect (or dialect (clutch-db-connection-sql-dialect conn)))
-         (sql (clutch-db-sql-trim-end sql)))
+         (sql (clutch-db-sql-trim-end sql dialect)))
     (if-let* ((from-pos (clutch-db-sql-find-top-level-clause
                          sql "FROM" nil dialect)))
       (let* ((star-qualifier
@@ -882,9 +883,11 @@ as one.  A query of its table as of another time, as found by
 `clutch-db-sql-reads-table-history-p', gets no candidate, since an edit by
 key would change the current row instead of the one shown."
   (let* ((dialect (clutch-db-connection-sql-dialect conn))
+         (exec-comment-p (clutch-db-sql-has-executable-comment-p sql dialect))
          (analysis-sql (clutch-db-sql-normalize sql dialect))
          (with-p (clutch-db-sql-starts-with-keyword-p analysis-sql '("WITH") dialect))
-         (chain (and with-p (clutch--row-identity-cte-chain conn analysis-sql dialect)))
+         (chain (and with-p (not exec-comment-p)
+                     (clutch--row-identity-cte-chain conn analysis-sql dialect)))
          (source-token (if with-p (plist-get chain :token)
                          (clutch-db-sql--source-table-token analysis-sql nil dialect)))
          (table (and source-token (clutch-db--source-table-name conn source-token)))
@@ -895,6 +898,7 @@ key would change the current row instead of the one shown."
          candidates
          identity-error)
     (when (and table
+               (not exec-comment-p)
                (not (clutch-db-sql-reads-table-history-p analysis-sql dialect)))
       (let* ((start (float-time))
              (cached (clutch--cached-row-identity
@@ -1245,9 +1249,10 @@ its CASE or MERGE clauses belong to that statement until the semicolon."
                        sql))))))
     (dolist (statement statements)
       (unless (clutch--confirm-high-risk-query statement)
-        (when (or (clutch-db-sql-destructive-p statement)
+        (when (or (clutch-db-sql-destructive-p statement dialect)
                   (and (plist-get dialect :cql)
-                       (equal "BEGIN" (clutch-db-sql-leading-keyword statement))))
+                       (equal "BEGIN"
+                              (clutch-db-sql-leading-keyword statement dialect))))
           (unless (yes-or-no-p
                    (format "Execute destructive query?\n  %s\n\nProceed? "
                            (truncate-string-to-width (string-trim statement) 80)))

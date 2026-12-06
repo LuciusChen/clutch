@@ -10477,23 +10477,32 @@ paging fetched the whole table and every page started at the first row."
   (let ((conn (clutch-db-sqlite-connect '(:database ":memory:")))
         (sql "SELECT id FROM t -- note"))
     (unwind-protect
-        (cl-flet ((ids (query)
-                    (mapcar #'car (clutch-db-result-rows
-                                   (clutch-db-query conn query)))))
+        (cl-flet ((fetch (query) (clutch-db-result-rows (clutch-db-query conn query)))
+                  (by-id (a b) (< (car a) (car b))))
           (clutch-db-query conn "CREATE TABLE t (id INTEGER PRIMARY KEY)")
           (clutch-db-query
            conn (concat "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL"
                         " SELECT i + 1 FROM n WHERE i < 30)"
                         " INSERT INTO t SELECT i FROM n"))
-          (should (equal (ids (clutch-db-build-paged-sql conn sql 1 10))
-                         (number-sequence 11 20)))
-          (should (equal (ids (clutch-db-build-paged-sql
+          (should (equal (fetch (clutch-db-build-paged-sql
                                conn (concat sql "\nORDER BY id") 0 3
                                '("id" . "DESC")))
-                         '(30 29 28)))
-          (should (equal (ids (clutch-db-build-count-sql conn sql)) '(30)))
-          (should (equal (ids (clutch-db-apply-where conn sql "id > 27"))
-                         '(28 29 30))))
+                         '((30) (29) (28))))
+          (pcase-dolist (`(,body ,tail)
+                         '(("SELECT id FROM t" " -- note")
+                           ("SELECT id, 'a; -- b' AS note FROM /* stock */ t ORDER BY id" "; -- end")
+                           ("WITH stock AS (SELECT id FROM t) SELECT id, id * 2 AS quantity FROM stock ORDER BY id DESC" "; /* end */")
+                           ("SELECT id FROM t WHERE id < 5 UNION ALL SELECT id FROM t WHERE id >= 5 ORDER BY 1" "")))
+            (dolist (limit '("" " LIMIT 4" " LIMIT 4 OFFSET 1"))
+              (let* ((query (concat body limit tail))
+                     (rows (fetch query)))
+                (ert-info (query)
+                  (when (string-empty-p limit)
+                    (should (equal rows (cl-loop for page below 4 append
+                                                 (fetch (clutch-db-build-paged-sql conn query page 8))))))
+                  (should (equal (fetch (clutch-db-build-count-sql conn query)) (list (list (length rows)))))
+                  (should (equal (sort (fetch (clutch-db-apply-where conn query "id > 2")) #'by-id)
+                                 (sort (seq-filter (lambda (row) (> (car row) 2)) rows) #'by-id))))))))
       (clutch-db-disconnect conn))))
 
 (ert-deftest clutch-db-test-sqlite-rewrites-keep-a-semicolon-inside-a-string ()

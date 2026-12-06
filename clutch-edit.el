@@ -1092,24 +1092,30 @@ column of each cidx.  Aliases of one source column must agree."
           (append (nreverse set-params) (cdr where-spec)))))
 
 (defun clutch-result--build-update-statements ()
-  "Build UPDATE statement specs from staged edits."
-  (let* ((table (clutch--result-source-table-or-user-error "Build UPDATE"))
-         (row-identity (clutch-result--row-identity-or-user-error table "Build UPDATE"))
-         (columns (clutch-result--update-source-columns
-                   (clutch--result-source-key)
-                   (delete-dups (mapcar #'cdar clutch--pending-edits))
-                   "build UPDATE"))
-         (by-identity (make-hash-table :test 'equal))
-         statements)
-    (pcase-dolist (`((,identity-vec . ,cidx) . ,val) clutch--pending-edits)
-      (push (cons cidx val) (gethash identity-vec by-identity)))
-    (maphash
-     (lambda (identity-vec edits)
-       (push (clutch-result--build-update-stmt
-              table identity-vec edits row-identity columns)
-             statements))
-     by-identity)
-    statements))
+  "Build UPDATE statement specs from staged edits.
+Edits on rows also staged for deletion are omitted so a primary-key edit
+cannot invalidate the subsequent DELETE."
+  (when-let* ((active-edits
+               (cl-remove-if (lambda (entry)
+                               (member (caar entry) clutch--pending-deletes))
+                             clutch--pending-edits)))
+    (let* ((table (clutch--result-source-table-or-user-error "Build UPDATE"))
+           (row-identity (clutch-result--row-identity-or-user-error table "Build UPDATE"))
+           (columns (clutch-result--update-source-columns
+                     (clutch--result-source-key)
+                     (delete-dups (mapcar #'cdar active-edits))
+                     "build UPDATE"))
+           (by-identity (make-hash-table :test 'equal))
+           statements)
+      (pcase-dolist (`((,identity-vec . ,cidx) . ,val) active-edits)
+        (push (cons cidx val) (gethash identity-vec by-identity)))
+      (maphash
+       (lambda (identity-vec edits)
+         (push (clutch-result--build-update-stmt
+                table identity-vec edits row-identity columns)
+               statements))
+       by-identity)
+      statements)))
 
 (defun clutch-result--build-pending-insert-statements ()
   "Build INSERT statement specs for staged new rows."
@@ -1299,21 +1305,27 @@ Use \\[clutch-result-submit] in the result buffer to submit."
   (clutch-edit--require-sql-staged-mutation "Stage delete")
   (let* ((indices (or (clutch--selected-row-indices)
                       (user-error "No row at point")))
-         (table (clutch--result-source-table-or-user-error "Stage DELETE"))
-         (row-identity (clutch-result--row-identity-or-user-error table "Stage DELETE"))
-         (display-rows (clutch--result-display-rows)))
-    (dolist (ridx indices)
-      (let ((identity-vec (clutch-db-row-identity-values
-                           (nth ridx display-rows)
-                           row-identity)))
-        (cl-pushnew identity-vec clutch--pending-deletes :test #'equal)))
-    (dolist (ridx indices)
-      (clutch--replace-row-at-index ridx))
-    (clutch--refresh-footer-line)
-    (force-mode-line-update)
-    (message "%s row%s staged for deletion — C-c C-c to submit"
-             (clutch--message-count (length indices))
-             (if (= (length indices) 1) "" "s"))))
+         (display-rows (clutch--result-display-rows))
+         (nrows (length display-rows))
+         (real-indices (cl-remove-if (lambda (ridx) (>= ridx nrows)) indices)))
+    (unless real-indices
+      (user-error "Cannot stage DELETE on staged insert rows; use %s to discard"
+                  (substitute-command-keys
+                   "\\[clutch-result-discard-pending-at-point]")))
+    (let* ((table (clutch--result-source-table-or-user-error "Stage DELETE"))
+           (row-identity (clutch-result--row-identity-or-user-error table "Stage DELETE")))
+      (dolist (ridx real-indices)
+        (let ((identity-vec (clutch-db-row-identity-values
+                             (nth ridx display-rows)
+                             row-identity)))
+          (cl-pushnew identity-vec clutch--pending-deletes :test #'equal)))
+      (dolist (ridx real-indices)
+        (clutch--replace-row-at-index ridx))
+      (clutch--refresh-footer-line)
+      (force-mode-line-update)
+      (message "%s row%s staged for deletion — C-c C-c to submit"
+               (clutch--message-count (length real-indices))
+               (if (= (length real-indices) 1) "" "s")))))
 
 ;;;; Insert row
 
