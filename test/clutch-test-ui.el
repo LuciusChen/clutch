@@ -2150,23 +2150,47 @@ Point left behind made the next cell command scroll back to it."
 
 (ert-deftest clutch-test-render-row-displays-null-placeholder ()
   "Result cells should display database NULL as a compact placeholder."
-  (with-temp-buffer
-    (setq-local clutch--result-column-defs '((:name "name" :type-category text)))
-    (let ((cell (clutch--render-row '(nil) 0 '(0) [8] nil)))
-      (should (string-match-p (regexp-quote "<null>") cell))
-      (should (text-property-any 0 (length cell) 'face 'clutch-null-face cell))
-      (should (equal (get-text-property 3 'clutch-full-value cell) nil)))))
+  (clutch-test--with-result-state
+   (:connection nil
+    :columns '("name")
+    :column-defs '((:name "name" :type-category text))
+    :rows '((nil))
+    :column-widths [8]
+    :render t)
+   (let ((pos (text-property-any (point-min) (point-max) 'clutch-col-idx 0)))
+     (should pos)
+     (should (string-match-p (regexp-quote "<null>") (buffer-string)))
+     (should (text-property-any (point-min) (point-max) 'face 'clutch-null-face))
+     (should (plist-member (text-properties-at pos) 'clutch-full-value))
+     (should (equal (get-text-property pos 'clutch-full-value) nil)))))
 
 (ert-deftest clutch-test-render-row-highlights-active-edit-target ()
   "Cells open in an edit buffer should use the staged-edit highlight."
-  (with-temp-buffer
-    (setq-local clutch--result-column-defs '((:name "id" :type-category numeric)
-                                             (:name "name" :type-category text)))
-    (let ((cell (clutch--render-row
-                 '(1 "before") 0 '(1) [4 8]
-                 (list :active-edit-cell (cons 0 1)))))
-      (should (text-property-any 0 (length cell)
-                                 'face 'clutch-modified-face cell)))))
+  (clutch-test--with-result-state
+   (:connection nil
+    :columns '("id" "name")
+    :column-defs '((:name "id" :type-category numeric :hidden t)
+                   (:name "name" :type-category text))
+    :rows '((1 "before"))
+    :column-widths [4 8])
+   (setq-local clutch--active-edit-cell (cons 0 1))
+   (clutch--render-result)
+   (let ((pos (text-property-any (point-min) (point-max) 'clutch-col-idx 1)))
+     (should pos)
+     (should-not (text-property-any (point-min) (point-max) 'clutch-col-idx 0))
+     (should (text-property-any pos (point-max)
+                                'face 'clutch-modified-face)))))
+
+(ert-deftest clutch-test-cell-visible-prefix-bounds-ascii-fast-path ()
+  "Visible prefix fast path should inspect only the visible prefix boundary."
+  (let ((long-tail (concat (make-string 40 ?a) "\n中文")))
+    (should (equal (clutch--cell-visible-prefix long-tail 6 t)
+                   '("aaaaa…" . ellipsis)))
+    (let ((res (clutch--cell-visible-prefix long-tail 6)))
+      (should (equal (substring-no-properties (car res)) "aaaaa…"))
+      (should (eq (get-text-property 5 'face (car res)) 'shadow))
+      (should (eq (cdr res) t))))
+  (should (equal (clutch--cell-visible-prefix "a" 0 t) '("" . t))))
 
 (ert-deftest clutch-test-display-select-contract ()
   "SELECT display should install source metadata, errors, and window metrics."
@@ -3598,13 +3622,18 @@ header string and column pixel widths, then reused."
      "tasks" "status"
      (lambda (_value)
        "done"))
-    (with-temp-buffer
-      (setq-local clutch--result-source-table "tasks"
-                  clutch--result-column-defs
-                  '((:name "status" :type-category numeric)))
-      (let ((cell (clutch--render-row '(2) 0 '(0) [6] nil)))
-        (should (string-match-p "done" cell))
-        (should (= (get-text-property 2 'clutch-full-value cell) 2))))))
+    (clutch-test--with-result-state
+     (:connection nil
+      :source-table "tasks"
+      :columns '("status")
+      :column-defs '((:name "status" :type-category numeric))
+      :rows '((2))
+      :column-widths [6]
+      :render t)
+     (let ((pos (text-property-any (point-min) (point-max) 'clutch-col-idx 0)))
+       (should pos)
+       (should (string-match-p "done" (buffer-string)))
+       (should (= (get-text-property pos 'clutch-full-value) 2))))))
 
 ;;;; Rendering — automatic child-frame cell preview
 
