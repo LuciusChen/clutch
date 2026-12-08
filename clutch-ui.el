@@ -272,17 +272,17 @@ Special cell sentinels become placeholders, nil → \"NULL\", t → \"true\",
 :false → \"false\", :null → \"null\", plists → formatted date/time strings,
 and JSON values → JSON strings."
   (cond
+   ((stringp val) val)
+   ((null val) "NULL")
    ((clutch--cell-placeholder-value val))
    ((clutch-db-value-preview-p val)
     (format "<%s preview; %s total> %s"
             (upcase (symbol-name (clutch-db-value-preview-type val)))
             (clutch-db-value-preview-length val)
             (clutch-db-value-preview-text val)))
-   ((null val) "NULL")
    ((eq val t) "true")
    ((eq val :false) "false")
    ((eq val :null) "null")
-   ((stringp val) val)
    ((numberp val) (number-to-string val))
    ((listp val) (or (clutch-db-format-temporal val) (format "%S" val)))
    ((or (hash-table-p val) (vectorp val))
@@ -419,6 +419,40 @@ not decimal digits with a decimal point."
         (goto-char (point-min))))
     (pop-to-buffer buf '((display-buffer-at-bottom)))))
 
+(defconst clutch--border-props
+  '(face clutch-border-face)
+  "Reusable text-property list for vertical table borders.")
+
+(defconst clutch--shadow-props
+  '(face shadow)
+  "Reusable text-property list for dimmed table gutter text.")
+
+(defconst clutch--modified-props
+  '(face clutch-modified-face)
+  "Reusable text-property list for edited row-gutter marks.")
+
+(defconst clutch--delete-props
+  '(face clutch-pending-delete-face)
+  "Reusable text-property list for staged-deletion row-gutter marks.")
+
+(defconst clutch--insert-props
+  '(face clutch-pending-insert-face)
+  "Reusable text-property list for staged-insert row-gutter marks.")
+
+(defconst clutch--spaces-cache
+  (let ((vec (make-vector 129 nil)))
+    (dotimes (i 129)
+      (aset vec i (make-string i ?\s)))
+    vec)
+  "Preallocated space strings indexed by length.")
+
+(defun clutch--spaces (count)
+  "Return a string of COUNT space characters, reusing cached strings."
+  (cond
+   ((<= count 0) "")
+   ((<= count 128) (aref clutch--spaces-cache count))
+   (t (make-string count ?\s))))
+
 (defun clutch--string-pad (str width &optional right-align)
   "Pad STR with spaces to reach display WIDTH.
 Unlike `string-pad', this accounts for wide characters (CJK).
@@ -426,7 +460,7 @@ When RIGHT-ALIGN is non-nil, pad on the left instead of the right."
   (let ((sw (string-width str)))
     (if (>= sw width)
         str
-      (let ((spaces (make-string (- width sw) ?\s)))
+      (let ((spaces (clutch--spaces (- width sw))))
         (if right-align
             (concat spaces str)
           (concat str spaces))))))
@@ -729,37 +763,57 @@ CHOICES is an alist of (VALUE . LABEL) entries in display order."
     (truncate-string-to-width text width nil nil
                               (and (>= width 1) #("…" 0 1 (face shadow))))))
 
-(defun clutch--cell-visible-prefix (text width)
+(defun clutch--cell-visible-prefix (text width &optional plain-ellipsis)
   "Return (DISPLAY . TRUNCATED) for TEXT rendered in cell WIDTH.
 Newlines are shown as `↵'.  Long strings are scanned only until
-the visible prefix is known."
-  (let ((limit (max 0 width))
-        (used 0)
-        (pos 0)
-        (len (length text))
-        truncated)
-    (while (and (< pos len) (not truncated))
-      (let* ((char (aref text pos))
-             (char (if (= char ?\n) ?↵ char))
-             (piece-width (char-width char)))
-        ;; `string-width' gives some isolated zero-width marks a column.
-        (when (zerop piece-width)
-          (setq piece-width (string-width (char-to-string char))))
-        (if (> (+ used piece-width) limit)
-            (setq truncated t)
-          (setq used (+ used piece-width)
-                pos (1+ pos)))))
-    (let ((prefix (string-replace "\n" #("↵" 0 1 (face shadow))
-                                  (substring-no-properties text 0 pos))))
-      (if (and (not truncated) (= pos len))
-          (cons prefix nil)
-        (cons (if (>= width 1)
-                  (concat (truncate-string-to-width
-                           prefix
-                           (1- width) nil nil "")
-                          #("…" 0 1 (face shadow)))
-                "")
-              t)))))
+the visible prefix is known.  When PLAIN-ELLIPSIS is non-nil and TEXT is
+truncated printable ASCII, leave the trailing ellipsis unpropertized and
+return `ellipsis' as TRUNCATED so callers can style it in place."
+  (let* ((limit (max 0 width))
+         (len (length text))
+         (fits (<= len limit))
+         (sample (if fits
+                     text
+                   (substring-no-properties text 0 (1+ limit)))))
+    (if (not (string-match-p "[^ -~]" sample))
+        (if fits
+            (cons (if (or (text-properties-at 0 text)
+                          (next-property-change 0 text))
+                      (substring-no-properties text)
+                    text)
+                  nil)
+          (if (>= limit 1)
+              (cons (concat (substring sample 0 (1- limit))
+                            (if plain-ellipsis
+                                "…"
+                              #("…" 0 1 (face shadow))))
+                    (if plain-ellipsis 'ellipsis t))
+            (cons "" t)))
+      (let ((used 0)
+            (pos 0)
+            truncated)
+        (while (and (< pos len) (not truncated))
+          (let* ((char (aref text pos))
+                 (char (if (= char ?\n) ?↵ char))
+                 (piece-width (char-width char)))
+            ;; `string-width' gives some isolated zero-width marks a column.
+            (when (zerop piece-width)
+              (setq piece-width (string-width (char-to-string char))))
+            (if (> (+ used piece-width) limit)
+                (setq truncated t)
+              (setq used (+ used piece-width)
+                    pos (1+ pos)))))
+        (let ((prefix (string-replace "\n" #("↵" 0 1 (face shadow))
+                                      (substring-no-properties text 0 pos))))
+          (if (and (not truncated) (= pos len))
+              (cons prefix nil)
+            (cons (if (>= width 1)
+                      (concat (truncate-string-to-width
+                               prefix
+                               (1- width) nil nil "")
+                              #("…" 0 1 (face shadow)))
+                    "")
+                  t)))))))
 
 (defun clutch--xml-like-string-p (val)
   "Return non-nil when string VAL appears to contain XML text.
@@ -801,11 +855,12 @@ Uses a stricter heuristic to avoid misclassifying plain \"<...\" text."
 
 (defun clutch--cell-placeholder-value (val &optional edited)
   "Return display placeholder text for special VAL or an EDITED empty string."
-  (pcase val
-    ((and "" (guard edited)) "<empty>")
-    (:clutch-generated-placeholder "<generated>")
-    (:clutch-default-placeholder "<default>")
-    (_ nil)))
+  (cond
+   ((symbolp val)
+    (pcase val
+      (:clutch-generated-placeholder "<generated>")
+      (:clutch-default-placeholder "<default>")))
+   ((and edited (equal val "")) "<empty>")))
 
 (defun clutch--column-width-sample (val col-def)
   "Return the untruncated result-cell text used to size VAL in COL-DEF."
@@ -897,7 +952,8 @@ wide-table rendering from repeatedly walking column definition lists."
 
 (defun clutch--cell-custom-display (value col-def)
   "Return custom display string for VALUE in COL-DEF, or nil."
-  (when-let* ((table clutch--result-source-table)
+  (when-let* (clutch-column-displayers
+              (table clutch--result-source-table)
               (column (plist-get col-def :name))
               (displayer (clutch--lookup-column-displayer table column)))
     (condition-case err
@@ -1329,14 +1385,17 @@ EDITED is the staged edit entry when modified.  ACTIVE-EDIT is non-nil
 when the cell is open in a cell edit buffer."
   (cond (edited 'clutch-modified-face)
         (active-edit 'clutch-modified-face)
-        ((clutch--cell-placeholder-value val) 'clutch-null-face)
         ((null val) 'clutch-null-face)
-        ((assq cidx clutch--fk-info) 'clutch-fk-face)
+        ((and (symbolp val) (clutch--cell-placeholder-value val)) 'clutch-null-face)
+        ((and clutch--fk-info (assq cidx clutch--fk-info)) 'clutch-fk-face)
         (t nil)))
 
-(defun clutch--cell-display-content (val w col-def edited &optional face)
-  "Return the unpadded display string for a cell value VAL in width W.
-COL-DEF describes the column.  EDITED is a staged edit and FACE styles VAL."
+(defun clutch--cell-display-spec (val w col-def edited &optional face defer-props)
+  "Return (DISPLAY . TRUNCATED) for cell value VAL in width W.
+COL-DEF describes the column, EDITED is a staged edit, and FACE styles VAL.
+When DEFER-PROPS is non-nil, omit the `clutch-cell-truncated' text property on
+DISPLAY (signaling truncation via TRUNCATED) and allow an unpropertized ASCII
+ellipsis marked by TRUNCATED equal to `ellipsis'."
   (let* ((display-val (if edited (cdr edited) val))
          (override (or (clutch--cell-placeholder-value display-val edited)
                        (clutch--cell-custom-display display-val col-def)))
@@ -1354,7 +1413,7 @@ COL-DEF describes the column.  EDITED is a staged edit and FACE styles VAL."
                          (clutch--cell-visible-prefix
                           (clutch--cell-text display-val
                                              (unless edited col-def))
-                          w)))))
+                          w (and defer-props (null face)))))))
          (s (car-safe display))
          (value-truncated (cdr-safe display))
          (placeholder (and value-truncated
@@ -1365,27 +1424,40 @@ COL-DEF describes the column.  EDITED is a staged edit and FACE styles VAL."
          (truncated (if (or override placeholder)
                         (> (string-width formatted) w)
                       value-truncated))
-         (incomplete (or value-truncated truncated)))
-    (let ((result
-           (cond
-            ((and json-cell (not truncated))
-             (clutch--json-display-highlight formatted))
-            ((and xml-cell
-                  (not truncated)
-                  (<= (length formatted) clutch--xml-cell-highlight-max-chars))
-             (clutch--xml-display-highlight formatted))
-            (truncated
-             (if (and (not override) (not placeholder))
-                 formatted
-               (clutch--truncate-display-string formatted w)))
-            (t formatted))))
-      (when (or face incomplete)
-        (setq result (copy-sequence result))
-        (when face
-          (add-face-text-property 0 (length result) face 'append result))
-        (when incomplete
-          (put-text-property 0 (length result) 'clutch-cell-truncated t result)))
-      result)))
+         (incomplete (or value-truncated truncated))
+         (plain-ellipsis (and defer-props
+                              (null face)
+                              (eq value-truncated 'ellipsis)
+                              (not override)
+                              (not placeholder)))
+         (result
+          (cond
+           ((and json-cell (not truncated))
+            (clutch--json-display-highlight formatted))
+           ((and xml-cell
+                 (not truncated)
+                 (<= (length formatted) clutch--xml-cell-highlight-max-chars))
+            (clutch--xml-display-highlight formatted))
+           (truncated
+            (if (and (not override) (not placeholder))
+                formatted
+              (clutch--truncate-display-string formatted w)))
+           (t formatted))))
+    (when (or face (and incomplete (not defer-props)))
+      (setq result (copy-sequence result))
+      (when face
+        (add-face-text-property 0 (length result) face 'append result))
+      (when (and incomplete (not defer-props))
+        (put-text-property 0 (length result) 'clutch-cell-truncated t result)))
+    (cons result
+          (cond
+           (plain-ellipsis 'ellipsis)
+           ((and incomplete (> (length result) 0)) t)))))
+
+(defun clutch--cell-display-content (val w col-def edited &optional face)
+  "Return the unpadded display string for a cell value VAL in width W.
+COL-DEF describes the column.  EDITED is a staged edit and FACE styles VAL."
+  (car (clutch--cell-display-spec val w col-def edited face)))
 
 (defun clutch--pending-insert-columns ()
   "Return (SOURCE . PLACEHOLDER) for each column of a staged result row."
@@ -1582,118 +1654,193 @@ only headers are measured."
          (= ridx (car active))
          (= cidx (cdr active)))))
 
-(defun clutch--render-cell-value (val ridx cidx width col-def numericp
-                                      edited face render-state)
-  "Render VAL as cell CIDX at row RIDX.
-WIDTH, COL-DEF, and NUMERICP are precomputed column metadata.  EDITED and FACE
-are precomputed row/cell state from RENDER-STATE."
-  (let* ((pixel-metric (plist-get render-state :pixel-metric))
+(defun clutch--make-row-render-scratch (specs)
+  "Return reusable cell-metadata scratch vectors for SPECS."
+  (let* ((ncols (length specs))
+         (cidxs (make-vector ncols 0)))
+    (cl-loop for spec in specs
+             for idx from 0
+             do (aset cidxs idx (aref spec 0)))
+    (vector (make-vector ncols 0)
+            (make-vector ncols 0)
+            cidxs
+            (make-vector ncols nil)
+            (make-vector ncols nil)
+            (make-vector ncols nil))))
+
+(defun clutch--prepare-row-cells
+    (row ridx specs render-state scratch chunks start-off
+         &optional identity-values row-face)
+  "Collect cell chunks and property metadata for ROW at RIDX.
+SPECS, RENDER-STATE, and SCRATCH carry precomputed column metadata, staged
+lookups, and reusable offset vectors.  CHUNKS and START-OFF accumulate the
+row's text chunks and character offset.  IDENTITY-VALUES and ROW-FACE reuse
+row-level staged metadata.  Return (CHUNKS . END-OFF)."
+  (let* ((row-vector (if (vectorp row) row (vconcat row)))
+         (row-len (length row-vector))
+         (identity (or identity-values
+                       (clutch--row-render-identity row render-state)))
+         (edits (plist-get render-state :edits))
+         (has-edits (and identity edits (> (hash-table-count edits) 0)))
+         (active (plist-get render-state :active-edit-cell))
+         (active-cidx (and active (= ridx (car active)) (cdr active)))
+         (pixel-metric (plist-get render-state :pixel-metric))
          (pixel-widths (plist-get render-state :pixel-widths))
-         (rendered (and pixel-widths
-                        (clutch--cached-cell-render
-                         val width cidx col-def edited face pixel-metric)))
-         (content (if rendered
-                      (car rendered)
-                    (clutch--cell-display-content val width col-def edited face)))
-         (content-pixels (cdr-safe rendered))
-         (padded (clutch--pad-display-string
-                  content width (and pixel-widths (aref pixel-widths cidx))
-                  numericp content-pixels))
-         (pad-str (make-string clutch-column-padding ?\s))
-         (body (concat (propertize "│" 'face 'clutch-border-face)
-                       pad-str padded pad-str)))
-    (add-text-properties 1 (length body)
-                         `(clutch-row-idx ,ridx
-                                          clutch-col-idx ,cidx
-                                          clutch-full-value ,(if edited (cdr edited) val))
-                         body)
-    (when (get-text-property 0 'clutch-cell-truncated content)
-      (put-text-property 1 (length body) 'clutch-cell-truncated t body))
-    body))
+         (pad-len clutch-column-padding)
+         (pad-str (clutch--spaces pad-len))
+         (border-and-pad (if (> pad-len 0) (concat "│" pad-str) "│"))
+         (border-and-pad-len (1+ pad-len))
+         (starts (aref scratch 0))
+         (ends (aref scratch 1))
+         (vals (aref scratch 3))
+         (truncs (aref scratch 4))
+         (has-props (aref scratch 5))
+         (off start-off)
+         (col-i 0))
+    (dolist (spec specs)
+      (let* ((cidx (aref spec 0))
+             (width (aref spec 1))
+             (col-def (aref spec 2))
+             (numericp (aref spec 3))
+             (val (and (< cidx row-len) (aref row-vector cidx)))
+             (edited (and has-edits (gethash (cons identity cidx) edits)))
+             (face (or row-face
+                       (clutch--cell-face
+                        val edited cidx (and active-cidx (= cidx active-cidx)))))
+             (rendered (and pixel-widths
+                            (clutch--cached-cell-render
+                             val width cidx col-def edited face pixel-metric)))
+             (spec-result (unless rendered
+                            (clutch--cell-display-spec
+                             val width col-def edited face t)))
+             (content (if rendered (car rendered) (car spec-result)))
+             (trunc-flag (if rendered
+                             (and (get-text-property 0 'clutch-cell-truncated content) t)
+                           (cdr spec-result)))
+             (content-pixels (cdr-safe rendered)))
+        (aset starts col-i off)
+        (aset vals col-i (if edited (cdr edited) val))
+        (push border-and-pad chunks)
+        (setq off (+ off border-and-pad-len))
+        (if pixel-widths
+            (let ((padded (clutch--pad-display-string
+                           content width (aref pixel-widths cidx)
+                           numericp content-pixels)))
+              (aset truncs col-i trunc-flag)
+              (aset has-props col-i t)
+              (push padded chunks)
+              (setq off (+ off (length padded))))
+          (let* ((content-props (or (text-properties-at 0 content)
+                                    (next-property-change 0 content)))
+                 (clen (length content))
+                 (cwidth (if (or (eq trunc-flag 'ellipsis)
+                                 (not (string-match-p "[^ -~]" content)))
+                             clen
+                           (string-width content)))
+                 (gap (- width cwidth)))
+            (aset has-props col-i (and content-props t))
+            (when (and numericp (> gap 0))
+              (push (clutch--spaces gap) chunks)
+              (setq off (+ off gap)))
+            (when (> clen 0)
+              (push content chunks)
+              (setq off (+ off clen)))
+            (aset truncs col-i
+                  (if (eq trunc-flag 'ellipsis) (1- off) trunc-flag))
+            (when (and (not numericp) (> gap 0))
+              (push (clutch--spaces gap) chunks)
+              (setq off (+ off gap)))))
+        (when (> pad-len 0)
+          (push pad-str chunks)
+          (setq off (+ off pad-len)))
+        (aset ends col-i off)
+        (setq col-i (1+ col-i))))
+    (cons chunks off)))
 
-(defun clutch--render-row (row ridx visible-cols widths render-state
-                               &optional column-specs identity-values row-face)
-  "Render a single data ROW at row index RIDX.
-VISIBLE-COLS is a list of column indices, WIDTHS is the width vector,
-and RENDER-STATE carries cached render data.  COLUMN-SPECS and
-IDENTITY-VALUES optionally reuse precomputed row metadata.  ROW-FACE marks
-a staged insertion or deletion.
-Returns a propertized string."
-  (let ((row-vector (if (vectorp row) row (vconcat row)))
-        (identity (or identity-values
-                      (clutch--row-render-identity row render-state)))
-        (specs (or column-specs
-                   (clutch--visible-column-specs visible-cols widths))))
-    (apply #'concat
-           (nconc (mapcar
-                   (lambda (spec)
-                     (let* ((cidx (aref spec 0))
-                            (width (aref spec 1))
-                            (col-def (aref spec 2))
-                            (numericp (aref spec 3))
-                            (val (and (< cidx (length row-vector))
-                                      (aref row-vector cidx)))
-                            (edited (clutch--render-edit-entry-for-identity
-                                     identity cidx render-state))
-                            (face (or row-face
-                                      (clutch--cell-face
-                                       val edited cidx
-                                       (clutch--active-edit-cell-p
-                                        ridx cidx render-state)))))
-                       (clutch--render-cell-value
-                        val ridx cidx width col-def numericp edited face
-                        render-state)))
-                   specs)
-                  (list (propertize "│" 'face 'clutch-border-face))))))
+(defun clutch--stamp-row-cells (row-start ridx ncols scratch tail-off)
+  "Apply border and cell text properties for RIDX from ROW-START.
+NCOLS, SCRATCH, and TAIL-OFF match `clutch--prepare-row-cells'."
+  (let ((starts (aref scratch 0))
+        (ends (aref scratch 1))
+        (cidxs (aref scratch 2))
+        (vals (aref scratch 3))
+        (truncs (aref scratch 4))
+        (has-props (aref scratch 5))
+        (i 0))
+    (while (< i ncols)
+      (let* ((b (+ row-start (aref starts i)))
+             (e (+ row-start (aref ends i)))
+             (cidx (aref cidxs i))
+             (full-val (aref vals i))
+             (trunc (aref truncs i))
+             (props (if trunc
+                        (list 'clutch-row-idx ridx
+                              'clutch-col-idx cidx
+                              'clutch-full-value full-val
+                              'clutch-cell-truncated t)
+                      (list 'clutch-row-idx ridx
+                            'clutch-col-idx cidx
+                            'clutch-full-value full-val))))
+        (set-text-properties b (1+ b) clutch--border-props)
+        (if (aref has-props i)
+            (add-text-properties (1+ b) e props)
+          (set-text-properties (1+ b) e props)
+          (when (integerp trunc)
+            (let ((ell (+ row-start trunc)))
+              (put-text-property ell (1+ ell) 'face 'shadow)))))
+      (setq i (1+ i)))
+    (set-text-properties (+ row-start tail-off) (+ row-start tail-off 1)
+                         clutch--border-props)))
 
-(defun clutch--render-row-line (row ridx visible-cols widths nw render-state
-                                    &optional column-specs)
-  "Return the rendered buffer line string for ROW at RIDX.
-VISIBLE-COLS, WIDTHS, and NW are precomputed table layout values.
-RENDER-STATE carries cached lookup tables for staged row state.
-COLUMN-SPECS optionally precomputes visible column metadata."
-  (let* ((global-first-row (or clutch--page-offset
-                               (* clutch--page-current clutch-result-max-rows)))
-         (bface 'clutch-border-face)
-         (pad-str (make-string clutch-column-padding ?\s))
-         (edit-row-table (plist-get render-state :edit-rows))
-         (identity-values (clutch--row-render-identity row render-state))
-         (row-face (clutch--staged-row-face nil identity-values render-state))
+(defun clutch--insert-row-line
+    (row ridx specs nw render-state scratch &optional pending-iidx global-first-row)
+  "Insert rendered line for ROW at RIDX directly into the current buffer.
+SPECS, NW, RENDER-STATE, and SCRATCH carry precomputed table layout and staged
+metadata.  When PENDING-IIDX is non-nil, render a staged insert ghost row;
+otherwise GLOBAL-FIRST-ROW supplies the 0-based page offset."
+  (let* ((row-start (point))
+         (pad-len clutch-column-padding)
+         (pad-str (clutch--spaces pad-len))
+         (identity-values (unless pending-iidx
+                            (clutch--row-render-identity row render-state)))
+         (row-face (if pending-iidx
+                       'clutch-pending-insert-face
+                     (clutch--staged-row-face nil identity-values render-state)))
          (editedp (and identity-values
-                       (gethash identity-values edit-row-table)))
-         (data-row (clutch--render-row row ridx visible-cols widths render-state
-                                       column-specs identity-values row-face))
-         (mark-char (cond (row-face "D")
+                       (gethash identity-values
+                                (plist-get render-state :edit-rows))))
+         (mark-char (cond (pending-iidx "I")
+                          (row-face "D")
                           (editedp "E")
                           (t " ")))
-         (num-label (string-pad
-                     (number-to-string
-                      (1+ (+ global-first-row ridx)))
-                     nw nil t))
-         (mark-face (or row-face (and editedp 'clutch-modified-face) 'shadow)))
-    (concat (propertize "│" 'face bface)
-            (propertize mark-char 'face mark-face)
-            (propertize num-label 'face 'shadow)
-            pad-str
-            data-row
-            "\n")))
-
-(defun clutch--render-pending-insert-row-line
-    (row iidx ridx visible-cols widths nw render-state &optional column-specs)
-  "Return the rendered ghost insert ROW line.
-ROW is the expanded insert row.  IIDX and RIDX are the staged-insert and
-display row indexes.  VISIBLE-COLS, WIDTHS, NW, RENDER-STATE, and optional
-COLUMN-SPECS use the same rendering contract as ordinary result rows."
-  (let* ((bface 'clutch-border-face)
-         (pad-str (make-string clutch-column-padding ?\s))
-         (data-row (clutch--render-row row ridx visible-cols widths render-state
-                                       column-specs nil 'clutch-pending-insert-face))
-         (num-label (string-pad (format "I%d" (1+ iidx)) nw nil t)))
-    (concat (propertize "│" 'face bface)
-            (propertize "I" 'face 'clutch-pending-insert-face)
-            (propertize num-label 'face 'shadow)
-            pad-str
-            data-row "\n")))
+         (mark-props (cond (pending-iidx clutch--insert-props)
+                           (row-face clutch--delete-props)
+                           (editedp clutch--modified-props)
+                           (t clutch--shadow-props)))
+         (num-str (if pending-iidx
+                      (format "I%d" (1+ pending-iidx))
+                    (number-to-string (1+ (+ (or global-first-row 0) ridx)))))
+         (num-len (length num-str))
+         (num-gap (- nw num-len))
+         (num-width (max nw num-len))
+         (chunks (list "│")))
+    (push mark-char chunks)
+    (when (> num-gap 0)
+      (push (clutch--spaces num-gap) chunks))
+    (push num-str chunks)
+    (when (> pad-len 0)
+      (push pad-str chunks))
+    (let* ((prepared (clutch--prepare-row-cells
+                      row ridx specs render-state scratch
+                      chunks (+ 2 num-width pad-len)
+                      identity-values row-face))
+           (tail-off (cdr prepared)))
+      (insert (apply #'concat (nreverse (cons "│\n" (car prepared)))))
+      (set-text-properties row-start (1+ row-start) clutch--border-props)
+      (set-text-properties (1+ row-start) (+ row-start 2) mark-props)
+      (set-text-properties (+ row-start 2) (+ row-start 2 num-width)
+                           clutch--shadow-props)
+      (clutch--stamp-row-cells row-start ridx (length specs) scratch tail-off))))
 
 (defun clutch--footer-row-summary (row-count page-num page-size total-rows
                                              &optional page-offset page-has-more)
@@ -2186,18 +2333,20 @@ header and column pixel widths so every redisplay after the first reuses it."
 
 (defun clutch--insert-data-rows (rows row-positions visible-cols widths nw
                                       render-state)
-  "Insert data ROWS into the current buffer.
+  "Insert data ROWS directly into the current buffer.
 ROW-POSITIONS stores line starts keyed by rendered row index.
 VISIBLE-COLS, WIDTHS, and NW are precomputed table layout values.
 RENDER-STATE contains render lookup tables for staged UI state."
-  (let ((column-specs (clutch--visible-column-specs visible-cols widths)))
+  (let* ((column-specs (clutch--visible-column-specs visible-cols widths))
+         (scratch (clutch--make-row-render-scratch column-specs))
+         (global-first-row (or clutch--page-offset
+                               (* clutch--page-current clutch-result-max-rows))))
     (cl-loop for row in rows
              for ridx from 0
-             for line = (clutch--render-row-line
-                         row ridx visible-cols widths nw render-state
-                         column-specs)
              do (aset row-positions ridx (point))
-             do (insert line))))
+             do (clutch--insert-row-line
+                 row ridx column-specs nw render-state scratch
+                 nil global-first-row))))
 
 (defun clutch--insert-pending-insert-rows (visible-cols widths nw nrows row-positions
                                                         render-state)
@@ -2206,14 +2355,14 @@ VISIBLE-COLS, WIDTHS describe columns.  NW is row-number digit width.
 NROWS is the count of real rows (used to compute ghost row indices).
 ROW-POSITIONS stores line starts keyed by rendered row index.
 RENDER-STATE contains render lookup tables for staged UI state."
-  (let ((column-specs (clutch--visible-column-specs visible-cols widths)))
+  (let* ((column-specs (clutch--visible-column-specs visible-cols widths))
+         (scratch (clutch--make-row-render-scratch column-specs)))
     (cl-loop for row in (clutch--pending-insert-render-rows render-state)
              for iidx from 0
              for ridx = (+ nrows iidx)
              do (aset row-positions ridx (point))
-             do (insert (clutch--render-pending-insert-row-line
-                         row iidx ridx visible-cols widths nw render-state
-                         column-specs)))))
+             do (clutch--insert-row-line
+                 row ridx column-specs nw render-state scratch iidx))))
 
 (defun clutch--searchable-header-column ()
   "Return the header column at point, including the end of an isearch match."
@@ -2569,6 +2718,8 @@ Preserves point position (row + column) across the render."
                         (and (equal save-ridx (car-safe clutch--last-cell-position))
                              (cdr-safe clutch--last-cell-position))))
          (inhibit-read-only t)
+         (inhibit-modification-hooks t)
+         (buffer-undo-list t)
          (visible-cols (clutch--visible-columns))
          (widths (clutch--effective-widths))
          (rows (clutch--result-display-rows))
@@ -2619,14 +2770,14 @@ Preserves point position (row + column) across the render."
       (clutch--goto-cell 0 nil))
      (t (goto-char (point-min))))))
 
-(defun clutch--rendered-row-line (ridx nrows rows)
-  "Return the rendered line for row RIDX, or nil if unsafe to splice in place.
+(defun clutch--row-splice-context (ridx nrows rows)
+  "Return render context for splicing row RIDX in place, or nil if unsafe.
 NROWS is the count of plain ROWS; RIDX at or beyond NROWS renders a staged
 pending-insert ghost row instead.  Returns nil when the row is missing or the
 pixel layout no longer matches `clutch--column-pixel-widths', signaling that a
 full `clutch--refresh-display' redraw is required instead."
   (let* ((pendingp (>= ridx nrows))
-         (iidx (- ridx nrows))
+         (iidx (and pendingp (- ridx nrows)))
          (widths (clutch--effective-widths))
          (pixel-metric (clutch--pixel-metric-signature))
          (base-render-state (clutch--build-render-state))
@@ -2641,13 +2792,12 @@ full `clutch--refresh-display' redraw is required instead."
          (pixel-widths (plist-get render-state :pixel-widths)))
     (when (and row (equal pixel-widths clutch--column-pixel-widths))
       (let* ((visible-cols (clutch--visible-columns))
-             (nw (clutch--row-number-digits))
-             (column-specs (clutch--visible-column-specs visible-cols widths)))
-        (if pendingp
-            (clutch--render-pending-insert-row-line
-             row iidx ridx visible-cols widths nw render-state column-specs)
-          (clutch--render-row-line
-           row ridx visible-cols widths nw render-state column-specs))))))
+             (specs (clutch--visible-column-specs visible-cols widths)))
+        (list row specs (clutch--row-number-digits) render-state
+              (clutch--make-row-render-scratch specs)
+              iidx
+              (or clutch--page-offset
+                  (* clutch--page-current clutch-result-max-rows)))))))
 
 (defun clutch--replace-row-at-index (ridx)
   "Re-render row RIDX in place without a full body redraw.
@@ -2673,22 +2823,25 @@ Falls back to `clutch--refresh-display' when row-local replacement is unsafe."
                             (forward-line 1)
                             (point))))
              (inhibit-read-only t)
-             (line (clutch--rendered-row-line ridx nrows rows)))
-        (if (not line)
+             (ctx (clutch--row-splice-context ridx nrows rows)))
+        (if (not ctx)
             (clutch--refresh-display)
-          (let ((delta (- (length line) (- end-pos line-pos))))
-            (save-excursion
-              (goto-char line-pos)
-              (delete-region line-pos end-pos)
-              (insert line))
-            (aset clutch--row-start-positions ridx line-pos)
-            (unless (zerop delta)
-              (cl-loop for idx from (1+ ridx)
-                       below (length clutch--row-start-positions)
-                       for pos = (aref clutch--row-start-positions idx)
-                       when pos
-                       do (aset clutch--row-start-positions idx
-                                (+ pos delta)))))
+          (let ((new-len
+                 (save-excursion
+                   (goto-char line-pos)
+                   (delete-region line-pos end-pos)
+                   (apply #'clutch--insert-row-line
+                          (car ctx) ridx (cdr ctx))
+                   (- (point) line-pos))))
+            (let ((delta (- new-len (- end-pos line-pos))))
+              (aset clutch--row-start-positions ridx line-pos)
+              (unless (zerop delta)
+                (cl-loop for idx from (1+ ridx)
+                         below (length clutch--row-start-positions)
+                         for pos = (aref clutch--row-start-positions idx)
+                         when pos
+                         do (aset clutch--row-start-positions idx
+                                  (+ pos delta))))))
           (when save-ridx
             (clutch--goto-cell save-ridx save-cidx)))))))
 
@@ -2706,8 +2859,8 @@ Falls back to `clutch--refresh-display' when row-local replacement is unsafe."
       (let* ((save-ridx (get-text-property (point) 'clutch-row-idx))
              (save-cidx (get-text-property (point) 'clutch-col-idx))
              (inhibit-read-only t)
-             (line (clutch--rendered-row-line ridx nrows rows)))
-        (if (not line)
+             (ctx (clutch--row-splice-context ridx nrows rows)))
+        (if (not ctx)
             (clutch--refresh-display)
           (let ((new-positions (make-vector (1+ old-count) nil)))
             (dotimes (idx old-count)
@@ -2715,7 +2868,8 @@ Falls back to `clutch--refresh-display' when row-local replacement is unsafe."
             (save-excursion
               (goto-char (point-max))
               (aset new-positions ridx (point))
-              (insert line))
+              (apply #'clutch--insert-row-line
+                     (car ctx) ridx (cdr ctx)))
             (setq clutch--row-start-positions new-positions))
           (when save-ridx
             (clutch--goto-cell save-ridx save-cidx)))))))
