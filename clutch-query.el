@@ -420,11 +420,9 @@ drawn at random for the session, which makes such a match very unlikely.")
   "\\(?:[[:alpha:]_$][[:alnum:]_$]*\\|`[^`]+`\\|\"[^\"]+\"\\|\\[[^]]+\\]\\)"
   "Conservative SQL identifier pattern accepted for writable projections.")
 
-(defun clutch--select-list-items (sql &optional dialect)
-  "Return outer SELECT list items from SQL under DIALECT, or nil."
-  (let* ((sql (clutch-db-sql-normalize sql dialect))
-         (case-fold-search t)
-         (from-pos (clutch-db-sql-find-top-level-clause sql "FROM" nil dialect)))
+(defun clutch--select-list-items (sql from-pos dialect)
+  "Return the SELECT items before FROM-POS in normalized SQL under DIALECT."
+  (let ((case-fold-search t))
     (when (and from-pos (string-match "\\`\\s-*SELECT\\b" sql))
       (let ((start (match-end 0))
             items)
@@ -471,30 +469,22 @@ Keep quoting until CONN resolves the base column, including through aliases."
                                "CURRENT_CATALOG"))))
             token)))))))
 
-(defun clutch--writable-select-projection (conn sql &optional base-table dialect)
-  "Describe the direct source columns in SQL on CONN under DIALECT.
+(defun clutch--writable-select-projection (conn sql from items dialect &optional base-table)
+  "Resolve SELECT ITEMS before FROM in SQL on CONN under DIALECT.
 Return `star' for the table's star or one source token or nil per item.
-A single BASE-TABLE star can also occur among other items."
-  (let ((dialect (or dialect (clutch-db-connection-sql-dialect conn))))
-    (if-let* ((items (clutch--select-list-items sql dialect)))
-        (let* ((qualifiers (when (cl-some (lambda (item) (string-search "." item)) items)
-                             (mapcar #'clutch-db-sql--table-raw-parts
-                                     (clutch--row-identity-source-qualifiers
-                                      sql
-                                      (clutch-db-sql-find-top-level-clause
-                                       sql "FROM" nil dialect)
-                                      dialect))))
-               (sources (mapcar (lambda (item)
-                                  (clutch--direct-projection-source-column conn item qualifiers))
-                                items)))
-          (cond
-           ((equal sources '(star)) 'star)
-           ((not (memq 'star sources)) sources)
-           ((and base-table (= (cl-count 'star sources) 1)
-                 (clutch-db-sql-source-table sql t dialect))
-            sources)
-           (t 'none)))
-      'none)))
+BASE-TABLE confirms a single source, allowing a star among other items."
+  (let* ((qualifiers (when (cl-some (lambda (item) (string-search "." item)) items)
+                       (mapcar #'clutch-db-sql--table-raw-parts
+                               (clutch--row-identity-source-qualifiers sql from dialect))))
+         (sources (mapcar (lambda (item)
+                            (clutch--direct-projection-source-column conn item qualifiers))
+                          items)))
+    (cond
+     ((null sources) 'none)
+     ((equal sources '(star)) 'star)
+     ((not (memq 'star sources)) sources)
+     ((and base-table (= (cl-count 'star sources) 1)) sources)
+     (t 'none))))
 
 (defun clutch--row-identity-key-expressions (conn candidate)
   "Return SELECT expressions for key CANDIDATE on CONN."
@@ -554,69 +544,62 @@ DIALECT supplies lexical rules for literals and comments."
                        sql (1+ filter-close))))))
       (clutch--row-identity-looking-at-keyword-p sql pos "OVER"))))
 
-(defun clutch--row-identity-select-list-has-aggregate-p (sql &optional dialect)
-  "Return non-nil for a non-window aggregate in SQL's outer SELECT list.
+(defun clutch--row-identity-select-list-has-aggregate-p (sql end dialect)
+  "Return non-nil for a non-window aggregate in SQL's SELECT list before END.
 DIALECT supplies lexical rules for literals and comments."
   (let ((case-fold-search t))
     (when (string-match "\\`\\s-*select\\b" sql)
       (let* ((start (match-end 0))
-             (end (clutch-db-sql-find-top-level-clause sql "FROM" nil dialect)))
-        (when end
-          (let ((select-list (substring sql start end))
-                (pos 0)
-                (len (- end start)))
-            (catch 'aggregate
-              (while (< pos len)
-                (if-let* ((skip (clutch-db-sql-skip-literal-or-comment
-                                 select-list pos t dialect)))
-                    (setq pos skip)
-                  (let ((char (aref select-list pos)))
-                    (cond
-                     ((= char ?\()
-                      (let ((inner (clutch-db-sql--skip-space
-                                    select-list (1+ pos))))
-                        (if (or (clutch--row-identity-looking-at-keyword-p
-                                 select-list inner "SELECT")
-                                (clutch--row-identity-looking-at-keyword-p
-                                 select-list inner "WITH"))
-                            (setq pos (if-let* ((close (clutch-db-sql-matching-paren-position
-                                                        select-list pos dialect)))
-                                          (1+ close)
-                                        len))
-                          (cl-incf pos))))
-                     ((clutch--row-identity-ident-char-p char)
-                      (let ((ident-start pos))
-                        (while (and (< pos len)
-                                    (clutch--row-identity-ident-char-p
-                                     (aref select-list pos)))
-                          (cl-incf pos))
-                        (let* ((ident (upcase (substring select-list ident-start pos)))
-                               (call-pos (clutch-db-sql--skip-space
-                                          select-list pos)))
-                          (when (and (member ident clutch--row-identity-aggregate-functions)
-                                     (< call-pos len)
-                                     (= (aref select-list call-pos) ?\()
-                                     (not (clutch--row-identity-window-aggregate-call-p
-                                           select-list call-pos dialect)))
-                            (throw 'aggregate t)))))
-                     (t
-                      (cl-incf pos))))))
-              nil)))))))
+             (select-list (substring sql start end))
+             (pos 0)
+             (len (- end start)))
+        (catch 'aggregate
+          (while (< pos len)
+            (if-let* ((skip (clutch-db-sql-skip-literal-or-comment
+                             select-list pos t dialect)))
+                (setq pos skip)
+              (let ((char (aref select-list pos)))
+                (cond
+                 ((= char ?\()
+                  (let ((inner (clutch-db-sql--skip-space
+                                select-list (1+ pos))))
+                    (if (or (clutch--row-identity-looking-at-keyword-p
+                             select-list inner "SELECT")
+                            (clutch--row-identity-looking-at-keyword-p
+                             select-list inner "WITH"))
+                        (setq pos (if-let* ((close (clutch-db-sql-matching-paren-position
+                                                    select-list pos dialect)))
+                                      (1+ close)
+                                    len))
+                      (cl-incf pos))))
+                 ((clutch--row-identity-ident-char-p char)
+                  (let ((ident-start pos))
+                    (while (and (< pos len)
+                                (clutch--row-identity-ident-char-p
+                                 (aref select-list pos)))
+                      (cl-incf pos))
+                    (let* ((ident (upcase (substring select-list ident-start pos)))
+                           (call-pos (clutch-db-sql--skip-space
+                                      select-list pos)))
+                      (when (and (member ident clutch--row-identity-aggregate-functions)
+                                 (< call-pos len)
+                                 (= (aref select-list call-pos) ?\()
+                                 (not (clutch--row-identity-window-aggregate-call-p
+                                       select-list call-pos dialect)))
+                        (throw 'aggregate t)))))
+                 (t
+                  (cl-incf pos))))))
+          nil)))))
 
-(defun clutch--row-identity-augmentable-sql-p (sql table &optional dialect)
-  "Return non-nil when SQL for TABLE may receive hidden identity columns.
-DIALECT supplies lexical rules for literals and comments."
-  (and table
-       (clutch-db-sql-source-table sql t dialect)
-       (not (clutch--row-identity-select-list-has-aggregate-p sql dialect))
+(defun clutch--row-preserving-projection-p (sql from-pos dialect)
+  "Can single-source SQL carry row identifiers under DIALECT?
+FROM-POS marks the end of its SELECT list."
+  (and (not (clutch--row-identity-select-list-has-aggregate-p sql from-pos dialect))
        (not (clutch-db-sql-next-top-level-clause-position
              sql 0 '("DISTINCT" "GROUP" "HAVING") dialect))
-       ;; A sole * must be qualifiable as TABLE.*; engines such as Oracle
-       ;; reject "SELECT *, hidden" once extra columns are appended.
-       (let ((from-pos (clutch-db-sql-find-top-level-clause sql "FROM" nil dialect)))
-         (or (not (and from-pos
-                       (clutch--row-identity-bare-star-select-p sql from-pos)))
-             (and (clutch--row-identity-source-qualifiers sql from-pos dialect) t)))))
+       ;; Oracle needs TABLE.* rather than a bare * before a hidden column.
+       (or (not (clutch--row-identity-bare-star-select-p sql from-pos))
+           (and (clutch--row-identity-source-qualifiers sql from-pos dialect) t))))
 
 (defun clutch--row-identity-bare-star-select-p (sql from-pos)
   "Return non-nil when SQL's select list before FROM-POS is a sole *."
@@ -624,30 +607,27 @@ DIALECT supplies lexical rules for literals and comments."
     (string-match-p "\\`SELECT[ \t\n\r]+\\*\\'"
                     (string-trim (substring sql 0 from-pos)))))
 
-(defun clutch--row-identity-select-list-comment-p (sql &optional dialect)
-  "Return non-nil when a comment precedes SQL's top-level FROM under DIALECT.
+(defun clutch--row-identity-select-list-comment-p (sql from-pos dialect)
+  "Return non-nil when a comment precedes FROM-POS in SQL under DIALECT.
 Hidden identity columns are appended to the select list's text, where a
 trailing line comment would swallow them, and a comment or optimizer hint
 hides a sole * from `clutch--row-identity-bare-star-select-p'.  String
 literals and quoted identifiers are skipped via DIALECT's lexical rules,
 so characters such as `#' or `--' inside quotes do not disable editing."
-  (cl-flet ((has-comment-p (rules)
-              (when-let* ((from-pos (clutch-db-sql-find-top-level-clause
-                                     sql "FROM" nil rules)))
-                (let ((pos 0)
-                      found)
-                  (while (and (not found) (< pos from-pos))
-                    (if-let* ((skip (clutch-db-sql-skip-literal-or-comment
-                                     sql pos t rules)))
-                        (if (memq (aref sql pos) '(?- ?/ ?#))
-                            (setq found t)
-                          (setq pos skip))
-                      (cl-incf pos)))
-                  found))))
-    (or (has-comment-p dialect)
-        (and (plist-get dialect :backslash-escapes-optional)
-             (has-comment-p
-              (plist-put (copy-sequence dialect) :backslash-escapes nil))))))
+  (cl-flet ((has-comment-p (rules end)
+              (let ((pos 0) found)
+                (while (and (not found) (< pos end))
+                  (if-let* ((skip (clutch-db-sql-skip-literal-or-comment sql pos t rules)))
+                      (if (memq (aref sql pos) '(?- ?/ ?#))
+                          (setq found t)
+                        (setq pos skip))
+                    (cl-incf pos)))
+                found)))
+    (or (has-comment-p dialect from-pos)
+        (and-let* (((plist-get dialect :backslash-escapes-optional))
+                   (rules (plist-put (copy-sequence dialect) :backslash-escapes nil))
+                   (end (clutch-db-sql-find-top-level-clause sql "FROM" nil rules)))
+          (has-comment-p rules end)))))
 
 (defun clutch--row-identity-source-qualifiers (sql from-pos &optional dialect)
   "Return exposed names of the single FROM relation in SQL at FROM-POS.
@@ -661,14 +641,13 @@ DIALECT supplies lexical rules for literals and comments."
         (list (clutch-db-sql-table-qualifier (car parts)) (car parts))))))
 
 (defun clutch--row-identity-inject-select-list (conn sql expressions aliases
-                                                     &optional dialect)
+                                                     &optional dialect from-pos)
   "Return SQL with hidden identity EXPRESSIONS inserted using ALIASES.
-CONN supplies identifier escaping for the hidden aliases and DIALECT
-supplies lexical rules when non-nil."
+CONN escapes aliases.  FROM-POS is the outer FROM under DIALECT, if known."
   (let* ((dialect (or dialect (clutch-db-connection-sql-dialect conn)))
          (sql (clutch-db-sql-trim-end sql dialect)))
-    (if-let* ((from-pos (clutch-db-sql-find-top-level-clause
-                         sql "FROM" nil dialect)))
+    (if-let* ((from-pos (or from-pos (clutch-db-sql-find-top-level-clause
+                                      sql "FROM" nil dialect))))
       (let* ((star-qualifier
               (and (clutch--row-identity-bare-star-select-p sql from-pos)
                    (car (clutch--row-identity-source-qualifiers
@@ -702,13 +681,9 @@ expression without an alias fails closed."
                             item))
       (match-string 1 item))))
 
-(defun clutch--cte-writable-projection (conn sql levels &optional dialect)
-  "Return the writable projection of CTE query SQL read through LEVELS on CONN.
-DIALECT supplies lexical rules for literals and comments.
-LEVELS run from the main statement inward, as `clutch-db-sql-source-chain'
-returns them.  Like `clutch--writable-select-projection', the value is
-`star' when every result column keeps its base table column's name, or one
-base column name or nil per result column."
+(defun clutch--cte-writable-projection (conn levels)
+  "Follow the output names in LEVELS to their base columns on CONN.
+Each level holds (SOURCES NAMES BOUNDS), outermost SELECT first."
   (cl-labels
       ((column (rest name)
          ;; The base column that column NAME of relation REST reads, or nil.
@@ -738,30 +713,16 @@ base column name or nil per result column."
          (cond
           ((null rest) sources)
           ((eq sources 'star)
-           (pcase-let ((`(,inner ,_ ,column-list) (car rest)))
-             (if (and (eq inner 'star) column-list)
+           ;; A star only has explicit names with a CTE column list.
+           (pcase-let ((`(,inner ,names ,_) (car rest)))
+             (if (and (eq inner 'star) names)
                  'none
                (columns (cdr rest) inner))))
           ((listp sources)
            (mapcar (lambda (source) (and source (column rest source)))
                    sources))
           (t 'none))))
-    ;; Parse each SELECT once rather than once per result column.
-    (let ((parsed
-           (mapcar
-            (lambda (level)
-              (let* ((text (substring sql (nth 0 level) (nth 1 level)))
-                     (sources (clutch--writable-select-projection
-                               conn text nil dialect))
-                     (column-list (plist-get (nth 2 level) :columns)))
-                (list sources
-                      (or column-list
-                          (and (listp sources)
-                               (mapcar #'clutch--select-item-label
-                                       (clutch--select-list-items text dialect))))
-                      column-list)))
-            levels)))
-      (columns (cdr parsed) (car (car parsed))))))
+    (columns (cdr levels) (caar levels))))
 
 (defun clutch--relation-name-count (sql name &optional dialect)
   "Return how many times SQL names NAME under DIALECT, its CTE included.
@@ -788,67 +749,53 @@ not count; a column of the same name does."
           (setq pos end))))
     count))
 
-(defun clutch--row-identity-cte-chain (conn sql &optional dialect)
-  "Return the source chain of CTE query SQL on CONN, or nil if uneditable.
-DIALECT supplies lexical rules for literals and comments.
-The value is the plist from `clutch-db-sql-source-chain' with :projection
-added.  Every SELECT on the way must be one that row identity can pass
-through: one relation, no aggregate, DISTINCT, GROUP BY or HAVING, no
-comment in its select list, and either `*' or a list without one.  A CTE
-on the way must have no reader besides the next SELECT out, which the
-identity columns would change too."
-  (let ((dialect (or dialect (clutch-db-connection-sql-dialect conn))))
-    (when-let* ((chain (clutch-db-sql-source-chain sql dialect))
-                ((cl-every
-                  (lambda (level)
-                    (let* ((text (substring sql (nth 0 level) (nth 1 level)))
-                           (items (clutch--select-list-items text dialect))
-                           (definition (nth 2 level)))
-                      (and (clutch--row-identity-augmentable-sql-p text t dialect)
-                           (not (clutch--row-identity-select-list-comment-p
-                                 text dialect))
-                           (or (null (cdr items))
-                               (not (cl-some (lambda (item)
-                                               (string-suffix-p "*" item))
-                                             items)))
-                           (or (null definition)
-                               (= (clutch--relation-name-count
-                                   sql (plist-get definition :name) dialect)
-                                  2)))))
-                  (plist-get chain :levels))))
-      (plist-put chain :projection
-                 (clutch--cte-writable-projection
-                  conn sql (plist-get chain :levels) dialect)))))
+(defun clutch--row-identity-cte-chain (conn sql dialect)
+  "Return the editable source chain of CTE query SQL on CONN under DIALECT.
+Split each SELECT list once and retain its original bounds for rewriting."
+  (when-let* ((chain (clutch-db-sql-source-chain sql dialect)))
+    (cl-loop
+     for level in (plist-get chain :levels)
+     for (start end definition) = level
+     for text = (string-trim-left (substring sql start end))
+     for from = (clutch-db-sql-find-top-level-clause text "FROM" nil dialect)
+     for items = (clutch--select-list-items text from dialect)
+     ;; Adding keys must neither change another reader nor mix a star
+     ;; with explicit columns on the way out.
+     unless (and (clutch--row-preserving-projection-p text from dialect)
+                 (not (clutch--row-identity-select-list-comment-p text from dialect))
+                 (or (null (cdr items))
+                     (not (cl-some (lambda (item) (string-suffix-p "*" item)) items)))
+                 (or (null definition)
+                     (= (clutch--relation-name-count sql (plist-get definition :name) dialect) 2)))
+     return nil
+     collect (let* ((sources (clutch--writable-select-projection conn text from items dialect))
+                    (names (or (plist-get definition :columns)
+                               (and (listp sources) (mapcar #'clutch--select-item-label items)))))
+               (list sources names level))
+     into levels
+     finally return (list :token (plist-get chain :token) :levels levels
+                          :projection (clutch--cte-writable-projection conn levels)))))
 
-(defun clutch--row-identity-inject-cte (conn sql levels expressions aliases
-                                             &optional dialect)
-  "Return CTE query SQL with identity EXPRESSIONS carried out through LEVELS.
-The innermost SELECT selects EXPRESSIONS as ALIASES, which CONN escapes,
-using DIALECT's lexical rules.
-Each outer one passes them on: a `*' does so already, a list of columns
-gains the aliases, and so does a CTE column list, so they reach the result
-as its last columns."
-  (let ((dialect (or dialect (clutch-db-connection-sql-dialect conn)))
-        (references (mapcar (lambda (alias)
-                              (clutch-db-escape-identifier conn alias))
+(defun clutch--row-identity-inject-cte (conn sql levels expressions aliases dialect)
+  "Carry identity EXPRESSIONS through the parsed LEVELS of SQL under DIALECT.
+The innermost SELECT adds EXPRESSIONS as ALIASES, which CONN escapes.
+Outer SELECTs and explicit CTE column lists pass the aliases on by name.
+A star already includes the extra columns."
+  (let ((references (mapcar (lambda (alias) (clutch-db-escape-identifier conn alias))
                             aliases))
         edits)
-    (cl-loop for (level . rest) on levels
-             for (start end definition) = level
-             for text = (substring sql start end)
-             do (unless (and rest
-                             (eq (clutch--writable-select-projection
-                                  conn text nil dialect)
-                                 'star))
-                  (push (list start end
-                              (clutch--row-identity-inject-select-list
-                               conn text (if rest references expressions)
-                               aliases dialect))
-                        edits))
-             (when-let* ((columns-end (plist-get definition :columns-end)))
-               (push (list columns-end columns-end
-                           (concat ", " (string-join references ", ")))
-                     edits)))
+    (cl-loop for ((sources _ (start end definition)) . rest) on levels
+             for columns-end = (plist-get definition :columns-end)
+             unless (and rest (eq sources 'star))
+             do (push (list start end
+                            (clutch--row-identity-inject-select-list
+                             conn (substring sql start end) (if rest references expressions)
+                             aliases dialect))
+                      edits)
+             when columns-end
+             do (push (list columns-end columns-end
+                            (concat ", " (string-join references ", ")))
+                      edits))
     ;; Apply the edits from the end so that their positions stay valid.
     (dolist (edit (sort edits (lambda (a b) (> (car a) (car b)))) sql)
       (setq sql (concat (substring sql 0 (nth 0 edit))
@@ -888,8 +835,19 @@ key would change the current row instead of the one shown."
          (with-p (clutch-db-sql-starts-with-keyword-p analysis-sql '("WITH") dialect))
          (chain (and with-p (not exec-comment-p)
                      (clutch--row-identity-cte-chain conn analysis-sql dialect)))
-         (source-token (if with-p (plist-get chain :token)
-                         (clutch-db-sql--source-table-token analysis-sql nil dialect)))
+         ;; A CTE's outer SELECT can still sort and filter when the
+         ;; chain cannot carry identity from a single underlying table.
+         (outer (if (and with-p (not chain))
+                    (cdr (clutch-db-sql-split-with-clause analysis-sql dialect))
+                  analysis-sql))
+         (from (unless chain (clutch-db-sql-find-top-level-clause outer "FROM" nil dialect)))
+         (single-source (and from (clutch-db-sql--source-table-token outer t dialect from)))
+         (simple-select (or (and chain t)
+                            (and single-source
+                                 (clutch--row-preserving-projection-p outer from dialect))))
+         (source-token (cond (with-p (plist-get chain :token))
+                             (single-source)
+                             (from (clutch-db-sql--source-table-token outer nil dialect from))))
          (table (and source-token (clutch-db--source-table-name conn source-token)))
          (source-schema (and source-token
                              (clutch-db--source-table-schema conn source-token)))
@@ -940,18 +898,19 @@ key would change the current row instead of the one shown."
                                      alias))
                                  (clutch--row-identity-hidden-aliases
                                   (length expressions)))))
-           (augment-p (and candidate expressions
+           (augment-p (and candidate expressions simple-select
                            (or chain
-                               (and (clutch--row-identity-augmentable-sql-p
-                                     analysis-sql table dialect)
-                                    (not (clutch--row-identity-select-list-comment-p
-                                          analysis-sql dialect))))))
+                               (not (clutch--row-identity-select-list-comment-p
+                                     analysis-sql from dialect)))))
            (projection
             (condition-case err
                 (clutch--projection-source-names
-                 conn (if chain (plist-get chain :projection)
-                        (clutch--writable-select-projection
-                         conn analysis-sql table dialect))
+                 conn (cond (chain (plist-get chain :projection))
+                            ((or with-p (not from)) 'none)
+                            (t (clutch--writable-select-projection
+                                conn analysis-sql from
+                                (clutch--select-list-items analysis-sql from dialect)
+                                dialect single-source)))
                  source-token (unless augment-p (plist-get candidate :columns)))
               (clutch-db-error
                (setq identity-error (or identity-error err))
@@ -968,8 +927,9 @@ key would change the current row instead of the one shown."
                           conn analysis-sql (plist-get chain :levels)
                           expressions aliases dialect))
                   (t (clutch--row-identity-inject-select-list
-                      conn analysis-sql expressions aliases dialect)))
+                      conn analysis-sql expressions aliases dialect from)))
             :table table
+            :simple-select simple-select
             :source-token source-token
             :source-schema source-schema
             :source-catalog source-catalog
@@ -1095,21 +1055,6 @@ same-named projection with Clutch's hidden values."
              for key = (downcase name)
              never (gethash key seen)
              do (puthash key t seen))))
-
-(defun clutch--server-rewritable-result-p (sql columns &optional dialect)
-  "Return non-nil when SQL result COLUMNS allow server sorting and filtering.
-The check is intentionally conservative: the SQL must be a simple single-table
-SELECT without its own row limit or explicit row-locking clause under DIALECT,
-and the actual result labels must be unique and nonempty.  After a WITH clause,
-the main statement is checked, so a CTE may be its table.  Arbitrary query
-results are displayed as result sets instead."
-  (let* ((analysis-sql (cdr (clutch-db-sql-split-with-clause sql dialect)))
-         (table (clutch-db-sql-source-table analysis-sql nil dialect)))
-    (and table
-         (not (clutch-db-sql-has-top-level-row-limit-p analysis-sql dialect))
-         (not (clutch-db-sql-locks-rows-p analysis-sql dialect))
-         (clutch--row-identity-augmentable-sql-p analysis-sql table dialect)
-         (clutch--unique-result-labels-p columns))))
 
 ;;;; Query execution engine
 

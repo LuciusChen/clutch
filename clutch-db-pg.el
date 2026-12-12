@@ -1666,19 +1666,8 @@ BACKGROUND defers dispatch while foreground work owns the connection."
     ((conn clutch-db-pg--connection) table callback &optional errback schema _catalog continue)
   "Read TABLE's columns and relations in SCHEMA on CONN asynchronously."
   (when (fboundp 'pgsql-exec-async)
-    (let ((outcome (clutch-db--metadata-outcome callback errback)))
-      (clutch-db-pg--column-metadata-async
-       conn table schema
-       (lambda (metadata error)
-         (if error (funcall outcome nil error)
-           (clutch-db-referencing-keys-async
-            conn table
-            (lambda (incoming)
-              (funcall outcome (plist-put metadata :referencing-keys incoming) nil))
-            (lambda (message) (funcall outcome nil (list 'clutch-db-error message)))
-            schema nil continue)))
-       continue))
-    t))
+    (clutch-db--table-relations-async
+     #'clutch-db-pg--column-metadata-async conn table schema callback errback continue)))
 
 ;;;; Re-entrancy guard
 

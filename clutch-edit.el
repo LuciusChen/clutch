@@ -40,6 +40,12 @@
 (defvar-local clutch--pending-inserts nil
   "List of field alists staged for insertion.")
 
+(defun clutch-result--pending-changes-p ()
+  "Return non-nil for staged row mutations in the current result buffer."
+  (or clutch--pending-edits
+      clutch--pending-deletes
+      clutch--pending-inserts))
+
 (defun clutch-result--refuse-if-moved ()
   "Signal unless the connection resolves names as this result's query did.
 A staged change, a page, a count and an export name the result's tables
@@ -62,6 +68,11 @@ ask where it is now is reported as the server gave it."
                                        (clutch-db--error-message err)))))))
       (user-error
        "The connection moved to another database or schema since this result's query ran; switch back, or run the query again")))))
+
+(defun clutch-result--ensure-source-connection ()
+  "Check the result's target after any reconnect or metadata wait."
+  (clutch--ensure-connection)
+  (clutch-result--refuse-if-moved))
 
 (defun clutch-result--require-connection ()
   "Signal unless this result has a connection, live or lost.
@@ -253,9 +264,7 @@ Ask the original relation about remaining names together."
                   (plist-get col :unresolved-source) nil)))))))
 
 (defun clutch-result--source-column-details (table op indices)
-  "Load details of source TABLE and bind the result columns at INDICES for OP."
-  (clutch--ensure-connection)
-  (clutch-result--refuse-if-moved)
+  "Bind INDICES for OP using TABLE details on the checked result connection."
   (let ((details (or (clutch--ensure-column-details clutch-connection table t)
                      (user-error "Cannot %s: source column metadata is unavailable" op))))
     (clutch-result--bind-source-columns
@@ -642,6 +651,7 @@ With WHOLE-EDIT-P, save or cancel the parent cell edit as well."
 
 (defun clutch-result--edit-pending-insert (ridx)
   "Re-open staged insert at result row RIDX in the insert buffer."
+  (clutch-result--refuse-if-moved)
   (let* ((display-rows (clutch--result-display-rows))
          (nrows (length display-rows))
          (iidx (- ridx nrows)))
@@ -688,6 +698,7 @@ the Record projection when checking that draft at save time."
              (original (nth draft-column display-row))
              (col-name (nth cidx clutch--result-columns))
              (col-def (nth cidx clutch--result-column-defs))
+             (_ (clutch-result--ensure-source-connection))
              (detail
               (or (clutch-result--writable-source-detail
                    (clutch--result-source-key) cidx op)
@@ -1091,31 +1102,25 @@ column of each cidx.  Aliases of one source column must agree."
                   (mapconcat #'identity (car where-spec) " AND "))
           (append (nreverse set-params) (cdr where-spec)))))
 
-(defun clutch-result--build-update-statements ()
-  "Build UPDATE statement specs from staged edits.
-Edits on rows also staged for deletion are omitted so a primary-key edit
-cannot invalidate the subsequent DELETE."
-  (when-let* ((active-edits
-               (cl-remove-if (lambda (entry)
-                               (member (caar entry) clutch--pending-deletes))
-                             clutch--pending-edits)))
-    (let* ((table (clutch--result-source-table-or-user-error "Build UPDATE"))
-           (row-identity (clutch-result--row-identity-or-user-error table "Build UPDATE"))
-           (columns (clutch-result--update-source-columns
-                     (clutch--result-source-key)
-                     (delete-dups (mapcar #'cdar active-edits))
-                     "build UPDATE"))
-           (by-identity (make-hash-table :test 'equal))
-           statements)
-      (pcase-dolist (`((,identity-vec . ,cidx) . ,val) active-edits)
-        (push (cons cidx val) (gethash identity-vec by-identity)))
-      (maphash
-       (lambda (identity-vec edits)
-         (push (clutch-result--build-update-stmt
-                table identity-vec edits row-identity columns)
-               statements))
-       by-identity)
-      statements)))
+(defun clutch-result--build-update-statements (active-edits)
+  "Build UPDATE statement specs from ACTIVE-EDITS."
+  (let* ((table (clutch--result-source-table-or-user-error "Build UPDATE"))
+         (row-identity (clutch-result--row-identity-or-user-error table "Build UPDATE"))
+         (columns (clutch-result--update-source-columns
+                   (clutch--result-source-key)
+                   (delete-dups (mapcar #'cdar active-edits))
+                   "build UPDATE"))
+         (by-identity (make-hash-table :test 'equal))
+         statements)
+    (pcase-dolist (`((,identity-vec . ,cidx) . ,val) active-edits)
+      (push (cons cidx val) (gethash identity-vec by-identity)))
+    (maphash
+     (lambda (identity-vec edits)
+       (push (clutch-result--build-update-stmt
+              table identity-vec edits row-identity columns)
+             statements))
+     by-identity)
+    statements))
 
 (defun clutch-result--build-pending-insert-statements ()
   "Build INSERT statement specs for staged new rows."
@@ -1135,19 +1140,25 @@ cannot invalidate the subsequent DELETE."
                table identity-vec row-identity))
             clutch--pending-deletes)))
 
+(defun clutch-result--pending-batch (&optional submit)
+  "Build the staged INSERT, UPDATE and DELETE groups for preview or SUBMIT.
+Only UPDATE needs live column metadata for a preview.  Exclude edits
+to deleted rows so a key change cannot invalidate a later DELETE."
+  (when submit (clutch-result--ensure-source-connection))
+  (let ((edits (cl-remove-if (lambda (entry) (member (caar entry) clutch--pending-deletes))
+                             clutch--pending-edits)))
+    (unless submit
+      (if edits (clutch-result--ensure-source-connection)
+        (clutch-result--require-connection)))
+    (list (when clutch--pending-inserts (clutch-result--build-pending-insert-statements))
+          (when edits (clutch-result--build-update-statements edits))
+          (when clutch--pending-deletes (clutch-result--build-pending-delete-statements)))))
+
 (defun clutch-result--pending-sql-statements ()
   "Return the staged SQL statements that would run on submit."
-  (unless (or clutch--pending-inserts clutch--pending-edits clutch--pending-deletes)
+  (unless (clutch-result--pending-changes-p)
     (user-error "No staged SQL"))
-  (clutch-result--require-connection)
-  (clutch-result--render-statements
-   (append
-    (when clutch--pending-inserts
-      (clutch-result--build-pending-insert-statements))
-    (when clutch--pending-edits
-      (clutch-result--build-update-statements))
-    (when clutch--pending-deletes
-      (clutch-result--build-pending-delete-statements)))))
+  (clutch-result--render-statements (apply #'append (clutch-result--pending-batch))))
 
 (defun clutch-result--pending-sql-content (&optional stmts)
   "Return STMTS as a trailing-newline-terminated staged SQL batch string.
@@ -1219,30 +1230,24 @@ mode."
   "Submit all staged row mutations: INSERT, UPDATE, DELETE.
 Execute INSERTs first, then UPDATEs, then DELETEs."
   (interactive)
-  (unless (or clutch--pending-edits clutch--pending-deletes clutch--pending-inserts)
+  (unless (clutch-result--pending-changes-p)
     (user-error "No staged changes"))
   (when (clutch--tx-uncertain-p clutch-connection)
     (user-error
      "Transaction state is uncertain; roll back or reconnect before submitting"))
-  (clutch--ensure-connection)
-  (clutch-result--refuse-if-moved)
-  (let* ((insert-stmts (when clutch--pending-inserts
-                         (clutch-result--build-pending-insert-statements)))
-         (update-stmts (when clutch--pending-edits
-                         (clutch-result--build-update-statements)))
-         (delete-stmts (when clutch--pending-deletes
-                         (clutch-result--build-pending-delete-statements)))
-         (insert-preview (clutch-result--render-statements insert-stmts))
-         (update-preview (clutch-result--render-statements update-stmts))
-         (delete-preview (clutch-result--render-statements delete-stmts))
-         (all-stmts (append insert-stmts update-stmts delete-stmts))
-         (preview-stmts (append insert-preview update-preview delete-preview))
-         (sql-text (mapconcat (lambda (s) (concat s ";")) preview-stmts "\n")))
+  (pcase-let* ((`(,insert-stmts ,update-stmts ,delete-stmts)
+                (clutch-result--pending-batch t))
+               (insert-preview (clutch-result--render-statements insert-stmts))
+               (update-preview (clutch-result--render-statements update-stmts))
+               (delete-preview (clutch-result--render-statements delete-stmts))
+               (preview-stmts (append insert-preview update-preview delete-preview))
+               (count (length preview-stmts))
+               (sql-text (mapconcat (lambda (s) (concat s ";")) preview-stmts "\n")))
     (clutch-result--ensure-where-guard delete-preview "DELETE")
     (clutch-result--ensure-where-guard update-preview "UPDATE")
     (when (yes-or-no-p (format "Submit %d statement%s?\n\n%s\n\nProceed? "
-                               (length all-stmts)
-                               (if (= (length all-stmts) 1) "" "s")
+                               count
+                               (if (= count 1) "" "s")
                                sql-text))
       (let (outcome restore-error)
         (condition-case err
@@ -1279,8 +1284,8 @@ Execute INSERTs first, then UPDATEs, then DELETEs."
             (user-error "%s" (clutch--humanize-db-error
                               (clutch-db--error-message restore-error)))
           (message "%s change%s %s"
-                   (clutch--message-count (length all-stmts))
-                   (if (= (length all-stmts) 1) "" "s")
+                   (clutch--message-count count)
+                   (if (= count 1) "" "s")
                    (if (eq outcome 'submitted) "submitted" "committed")))))))
 
 ;;;; Delete rows

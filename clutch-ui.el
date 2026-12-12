@@ -1873,38 +1873,23 @@ records one-row lookahead."
 
 (defun clutch--footer-aggregate-part ()
   "Build footer part for the last aggregate summary."
-  (when-let* ((stats clutch--aggregate-summary))
-    (let* ((dim 'font-lock-comment-face)
-           (hi 'font-lock-keyword-face)
-           (label (plist-get stats :label))
-           (label-part (unless (string= label "selection")
-                         (propertize (format "[%s] " label) 'face dim))))
-      (if (> (plist-get stats :count) 0)
-          (concat
-           (clutch--footer-icon '(mdicon . "nf-md-calculator_variant") "∑"
-                                'font-lock-keyword-face)
-           label-part
-           (propertize (format " sum=%g avg=%g min=%g max=%g"
-                               (plist-get stats :sum)
-                               (plist-get stats :avg)
-                               (plist-get stats :min)
-                               (plist-get stats :max))
-                       'face hi)
-           (propertize (format " [r%d c%d s%d]"
-                               (plist-get stats :rows)
-                               (plist-get stats :cells)
-                               (plist-get stats :skipped))
-                       'face dim))
-        (concat
-         (clutch--footer-icon '(mdicon . "nf-md-calculator_variant") "∑"
-                              'font-lock-keyword-face)
-         label-part
-         (propertize " n/a" 'face hi)
-         (propertize (format " [r%d c%d s%d]"
-                             (plist-get stats :rows)
-                             (plist-get stats :cells)
-                             (plist-get stats :skipped))
-                     'face dim))))))
+  (when-let* ((stats clutch--aggregate-summary)
+              (label (plist-get stats :label)))
+    (concat
+     (clutch--footer-icon '(mdicon . "nf-md-calculator_variant") "∑"
+                          'font-lock-keyword-face)
+     (unless (string= label "selection")
+       (propertize (format "[%s] " label) 'face 'font-lock-comment-face))
+     (propertize (if (> (plist-get stats :count) 0)
+                     (format " sum=%g avg=%g min=%g max=%g"
+                             (plist-get stats :sum) (plist-get stats :avg)
+                             (plist-get stats :min) (plist-get stats :max))
+                   " n/a")
+                 'face 'font-lock-keyword-face)
+     (propertize (format " [r%d c%d s%d]"
+                         (plist-get stats :rows) (plist-get stats :cells)
+                         (plist-get stats :skipped))
+                 'face 'font-lock-comment-face))))
 
 (defun clutch--footer-filter-parts ()
   "Build footer parts for active filters and aggregate summary.

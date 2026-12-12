@@ -2619,36 +2619,31 @@ throughout."
                 (clutch-db-query conn (format drop schema))))))))))
 
 (ert-deftest clutch-test-live-completion-does-not-cache-unknown-table ()
-  "Deferred native completion should not cache a parsed nonexistent table."
+  "A mistyped table should neither trigger a column request nor enter the cache."
   :tags '(:clutch-live :native-columns-live)
+  (unless (memq clutch-test-backend '(pg mysql))
+    (ert-skip "Live backend is not a deferred native SQL adapter"))
   (clutch-test--with-conn conn
-    (unless (memq clutch-test-backend '(pg mysql))
-      (ert-skip "Live backend is not a deferred native SQL adapter"))
     (should (clutch-db-completion-deferred-columns-p conn))
     (clutch-test--with-isolated-metadata-caches
       (let ((schema (make-hash-table :test 'equal))
             (table (format "clutch_missing_%d" (emacs-pid)))
-            (missing (make-symbol "missing"))
-            scheduled)
+            requests)
         (dolist (known-table (clutch-db-list-tables conn))
           (puthash known-table nil schema))
         (puthash conn schema clutch--schema-cache)
         (puthash conn (list :state 'ready) clutch--schema-status-cache)
-        (cl-letf (((symbol-function 'run-with-idle-timer)
-                   (lambda (_secs _repeat fn &rest args)
-                     (setq scheduled (cons fn args))
-                     'fake-timer)))
-          (with-temp-buffer
-            (clutch-mode)
-            (setq-local clutch-connection conn)
-            (insert (format "select * from %s where nam" table))
-            (goto-char (point-min))
-            (search-forward "nam")
-            (completion-at-point)))
-        (when scheduled
-          (apply (car scheduled) (cdr scheduled)))
-        (should-not scheduled)
-        (should (eq (gethash table schema missing) missing))))))
+        (cl-flet ((record-request (_conn name &rest _) (push name requests)))
+          (advice-add 'clutch-db-list-columns-async :before #'record-request)
+          (unwind-protect
+              (with-temp-buffer
+                (clutch-mode)
+                (setq-local clutch-connection conn)
+                (insert (format "select * from %s where nam" table))
+                (completion-at-point))
+            (advice-remove 'clutch-db-list-columns-async #'record-request)))
+        (should-not requests)
+        (should (eq (gethash table schema 'missing) 'missing))))))
 
 (ert-deftest clutch-test-live-object-describe-uses-real-table-and-index-metadata ()
   "Object describe should render real table/index metadata from the backend."

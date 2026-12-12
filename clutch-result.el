@@ -543,12 +543,6 @@ Use PREPARED-SQL to include the hidden identity columns for a fetch."
         (clutch-db-apply-where clutch-connection base clutch--where-filter)
       base)))
 
-(defun clutch-result--pending-changes-p ()
-  "Return non-nil for staged row mutations in the current result buffer."
-  (or clutch--pending-edits
-      clutch--pending-deletes
-      clutch--pending-inserts))
-
 (defun clutch-result--pending-snapshot ()
   "Return a snapshot of staged row mutations in the current result buffer."
   (list (copy-tree clutch--pending-edits)
@@ -751,17 +745,10 @@ SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
          (params clutch--connection-params)
          (product clutch--conn-sql-product)
          (dialect (clutch-db-connection-sql-dialect connection))
-         (analysis-sql (clutch-db-sql-normalize
-                        (or (plist-get result-context :base-query) sql)
-                        dialect))
          (raw-columns (clutch-db-result-columns result))
-         (prepared-source-table (plist-get row-identity-prep :table))
-         (source-table
-          (or (plist-get result-context :source-table)
-              (and (or (plist-get row-identity-prep :cte)
-                       (clutch--row-identity-augmentable-sql-p
-                        analysis-sql prepared-source-table dialect))
-                   prepared-source-table)))
+         (simple-select (plist-get row-identity-prep :simple-select))
+         (source-table (or (plist-get result-context :source-table)
+                           (and simple-select (plist-get row-identity-prep :table))))
          (page (if server-pageable
                    (clutch-result--split-page-lookahead-rows
                     (clutch-db-result-rows result) page-size)
@@ -786,8 +773,8 @@ SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
              :resolution-context resolution-context))
       (when (and server-pageable (not (plist-member result-context :server-rewritable)))
         (setq-local clutch--result-server-rewritable
-                    (clutch--server-rewritable-result-p
-                     sql clutch--result-column-defs dialect)))
+                    (and simple-select
+                         (clutch--unique-result-labels-p clutch--result-column-defs))))
       ;; A server-side filter result restores the query it filters.
       (when (plist-member result-context :where-filter)
         (setq-local clutch--base-query (plist-get result-context :base-query)
@@ -886,8 +873,7 @@ discarding staged changes."
                      clutch--order-by)))
     (unless effective-sql
       (user-error "Pagination not available for this query"))
-    (clutch--ensure-connection)
-    (clutch-result--refuse-if-moved)
+    (clutch-result--ensure-source-connection)
     (unless discard-confirmed
       (clutch-result--confirm-discard-pending
        "Discard staged changes and change page? " "Page change cancelled"))
@@ -1156,7 +1142,8 @@ If the result has columns, shows a table; otherwise shows DML summary."
                   (user-error "Result buffer no longer exists"))
             (current-buffer))))
     (with-current-buffer result-buffer
-      (clutch-edit--require-sql-staged-mutation "Edit / re-edit"))
+      (clutch-result--require-action 'sql-mutation "Edit / re-edit")
+      (clutch--refuse-while-running clutch-connection))
     (if (eq result-buffer return-buffer)
         (clutch-result-edit--open-cell
          (or (clutch--cell-at-point) (user-error "No cell at point")) return-buffer)
@@ -1399,8 +1386,7 @@ Call THEN, when supplied, once the count is available."
   (clutch-result--require-connection)
   (let ((base (clutch-result--effective-query))
         confirmed-pending)
-    (clutch--ensure-connection)
-    (clutch-result--refuse-if-moved)
+    (clutch-result--ensure-source-connection)
     (when (and last-page
                (or clutch--page-has-more (> clutch--page-current 0))
                (clutch-result--pending-changes-p))
@@ -3521,6 +3507,7 @@ OP is a short operation description used in user-facing error messages."
   (let* ((table (clutch--result-source-table-or-user-error op))
          (row-identity (clutch-result--row-identity-or-user-error table op))
          (key (clutch--result-source-key))
+         (_ (clutch-result--ensure-source-connection))
          (details (clutch-result--source-column-details key op col-indices))
          (columns (clutch-result--update-source-columns
                    key

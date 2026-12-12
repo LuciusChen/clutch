@@ -622,30 +622,27 @@ already queued column-details request, whose completion releases its slot."
 (defun clutch--ensure-columns-async (conn schema table &optional async-only)
   "Queue a column-name fetch for TABLE in SCHEMA on CONN when needed.
 With ASYNC-ONLY, skip backends that decline background loading."
-  (let ((columns (if schema (gethash table schema 'missing) 'missing))
-        (state (plist-get
-                (clutch--metadata-status conn table :columns-status)
-                :state)))
-    (unless (or (eq columns 'missing)
-                columns
-                (memq state '(loading ready failed)))
-      (let ((started
-             (clutch--start-table-metadata-request
-              conn table table :columns-status "list-columns"
-              #'clutch-db-list-columns-async
-              (lambda (columns)
-                (when-let* ((live-schema
-                             (gethash conn clutch--schema-cache))
-                            ((not (eq (gethash table live-schema 'missing) 'missing))))
-                  (puthash table columns live-schema)
-                  (clutch--set-metadata-status
-                   conn table :columns-status 'ready))))))
-        (unless started
-          (clutch--clear-metadata-status conn table :columns-status)
-          (unless async-only
-            (clutch--ensure-columns conn schema table)
-            (clutch--notify-metadata-state-changed conn))))
-      t)))
+  (when (and schema (null (gethash table schema 'missing))
+             (not (memq (plist-get (clutch--metadata-status conn table :columns-status)
+                                   :state)
+                        '(loading ready failed))))
+    (let ((started
+           (clutch--start-table-metadata-request
+            conn table table :columns-status "list-columns"
+            #'clutch-db-list-columns-async
+            (lambda (columns)
+              (when-let* ((live-schema
+                           (gethash conn clutch--schema-cache))
+                          ((not (eq (gethash table live-schema 'missing) 'missing))))
+                (puthash table columns live-schema)
+                (clutch--set-metadata-status
+                 conn table :columns-status 'ready))))))
+      (unless started
+        (clutch--clear-metadata-status conn table :columns-status)
+        (unless async-only
+          (clutch--ensure-columns conn schema table)
+          (clutch--notify-metadata-state-changed conn))))
+    t))
 
 (defun clutch--ensure-column-details (conn table &optional strict)
   "Return column details for TABLE on CONN, loading lazily if needed.

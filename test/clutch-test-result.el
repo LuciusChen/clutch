@@ -789,7 +789,7 @@ after the edit is staged."
                                           "users" '("id") '(0))
                     clutch--pending-edits '((([1] . 1) . "alice")))
         (should (equal (error-message-string
-                        (should-error (clutch-result--build-update-statements)
+                        (should-error (clutch-result--pending-sql-statements)
                                       :type 'user-error))
                        "Cannot build UPDATE: selected columns are not writable source columns: name"))))))
 
