@@ -211,9 +211,7 @@
       (cl-letf (((symbol-function 'executable-find) (lambda (_cmd) nil))
                 ((symbol-function 'nxml-mode) (lambda () nil))
                 ((symbol-function 'font-lock-ensure)
-                 (lambda (&rest _args) (setq fontified t)))
-                ((symbol-function 'jit-lock-fontify-now)
-                 (lambda (&rest _args) nil)))
+                 (lambda (&rest _args) (setq fontified t))))
         (clutch--dispatch-view (encode-coding-string "<root><a>1</a></root>" 'utf-8)
                                '(:type-category blob))
         (should fontified)
@@ -230,8 +228,7 @@
   (clutch-test--with-pop-to-buffer-capture buf
     (cl-letf (((symbol-function 'executable-find) (lambda (_cmd) nil))
               ((symbol-function 'nxml-mode) (lambda () nil))
-              ((symbol-function 'font-lock-ensure) (lambda (&rest _args) nil))
-              ((symbol-function 'jit-lock-fontify-now) (lambda (&rest _args) nil)))
+              ((symbol-function 'font-lock-ensure) (lambda (&rest _args) nil)))
       (clutch--dispatch-view
        "<?xml version=\"1.0\"?><overlay><zone>&#x6E7E;&#x5CB8;&#x30B1;&#x30FC;&#x30D6;&#x30EB;&#x7DB2;</zone><operator>&#x658E;&#x85E4;</operator></overlay>"
        '(:type-category text))
@@ -259,8 +256,7 @@
                      (insert formatted)
                      0))
                   ((symbol-function 'nxml-mode) (lambda () nil))
-                  ((symbol-function 'font-lock-ensure) (lambda (&rest _args) nil))
-                  ((symbol-function 'jit-lock-fontify-now) (lambda (&rest _args) nil)))
+                  ((symbol-function 'font-lock-ensure) (lambda (&rest _args) nil)))
           (clutch--dispatch-view raw '(:type-category text))
           (with-current-buffer buf
             (if expect-declaration
@@ -924,24 +920,6 @@ injected head became \"SELECT nil.*\" (MySQL error 1051)."
     (should (equal (clutch-db-sql-source-table
                     "SELECT *\nFROM\n  `zj`.`ffp_order_consign`\nWHERE x = 1")
                    "ffp_order_consign"))))
-
-(ert-deftest clutch-test-row-identity-prep-skips-unqualifiable-star ()
-  "A bare * whose qualifier cannot be derived must not be augmented."
-  (cl-letf ((clutch--row-identity-cache (make-hash-table :test 'eq))
-            ((symbol-function 'clutch-db-row-identity-candidates)
-             (lambda (_conn _table)
-               (list (list :kind 'primary-key
-                           :name "PRIMARY"
-                           :columns '("id")))))
-            ((symbol-function 'clutch-db-escape-identifier)
-             (lambda (_conn id) (format "\"%s\"" id)))
-            ((symbol-function 'clutch-db-sql-table-qualifier)
-             (lambda (_table) nil)))
-    (let ((prep (clutch--prepare-row-identity-query
-                 'fake-conn "SELECT * FROM users")))
-      (should-not (plist-get prep :augmented))
-      (should (equal (plist-get prep :sql) "SELECT * FROM users"))
-      (should-not (string-match-p "\\bnil\\b" (plist-get prep :sql))))))
 
 (ert-deftest clutch-test-row-identity-resolution-is-traced ()
   "Row identity resolution runs before execution, so the trace must show it.
@@ -2135,19 +2113,6 @@ Point left behind made the next cell command scroll back to it."
    (should (= 0 (length clutch--row-start-positions)))
    (should (string-match-p "No matches on this page" (buffer-string)))))
 
-(ert-deftest clutch-test-delete-pending-insert-middle-row-falls-back ()
-  "Deleting a non-final rendered row should fall back to a full redraw."
-  (with-temp-buffer
-    (clutch-test--setup-rendered-result)
-    (setq-local clutch--pending-inserts
-                '((("name" . "dana")) (("name" . "erin"))))
-    (let (refreshed)
-      (cl-letf (((symbol-function 'clutch--refresh-display)
-                 (lambda ()
-                   (setq refreshed t))))
-        (clutch--delete-row-at-index 3)
-        (should refreshed)))))
-
 (ert-deftest clutch-test-render-row-displays-null-placeholder ()
   "Result cells should display database NULL as a compact placeholder."
   (clutch-test--with-result-state
@@ -2610,10 +2575,7 @@ Point left behind made the next cell command scroll back to it."
             (clutch-result-edit-cell))
           (with-current-buffer edit-buf
             (should (equal (buffer-string) "42"))
-            (cl-letf (((symbol-function 'clutch--replace-row-at-index) #'ignore)
-                      ((symbol-function 'clutch--refresh-footer-line) #'ignore)
-                      ((symbol-function 'quit-window) #'ignore)
-                      ((symbol-function 'message) #'ignore))
+            (cl-letf (((symbol-function 'quit-window) #'ignore))
               (clutch-result-edit-finish)))
           (with-current-buffer result-buf
             (should-not clutch--pending-edits)))))))

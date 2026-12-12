@@ -67,6 +67,7 @@ the edit buffer behind it is killed with it."
       (pop-to-buffer result)
       (clutch--goto-cell 1 1)
       (clutch-result-discard-pending-at-point)
+      (should (string-match-p "I1 .*B" (clutch-test--rendered-line-at 1)))
       (clutch-result-insert-row)
       (clutch-result-insert-cancel)
       (pop-to-buffer form)
@@ -277,11 +278,10 @@ A row that shows the same value under another identity has changed too."
           (with-current-buffer buf
             (erase-buffer)
             (insert "ann")
-            (cl-letf (((symbol-function 'quit-window) #'ignore))
-              (let ((err (should-error (clutch-result-edit-finish)
-                                       :type 'user-error)))
-                (should (string-match-p "Edited row changed"
-                                        (error-message-string err))))))
+            (let ((err (should-error (clutch-result-edit-finish)
+                                     :type 'user-error)))
+              (should (string-match-p "Edited row changed"
+                                      (error-message-string err)))))
           (should-not (with-current-buffer result-buf
                         clutch--pending-edits)))))))
 
@@ -1647,8 +1647,7 @@ from closing."
     (with-current-buffer edit-buf
       (erase-buffer)
       (insert "after")
-      (cl-letf (((symbol-function 'quit-window) #'ignore))
-        (should-error (clutch-result-edit-finish) :type 'user-error)))))
+      (should-error (clutch-result-edit-finish) :type 'user-error))))
 
 (ert-deftest clutch-test-insert-stage-validates-fields-before-stage ()
   "Insert staging should reject invalid enum, bool, JSON, temporal, and numeric values."

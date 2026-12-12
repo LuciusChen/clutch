@@ -483,38 +483,29 @@ The exact-name match only needs entries under the name's prefix."
 ;;;; Object — describe and DDL
 
 (ert-deftest clutch-test-describe-dwim-prompts-when-point-has-no-object ()
-  "Describe-dwim should resolve an object and then open its describe view."
-  (let (resolved-prompt captured)
-    (with-temp-buffer
-      (setq-local clutch-connection 'fake-conn)
-      (cl-letf (((symbol-function 'thing-at-point) (lambda (&rest _) nil))
-                ((symbol-function 'clutch--resolve-object-entry)
-                 (lambda (prompt &rest _args)
-                   (setq resolved-prompt prompt)
-                   '(:name "IDX_A" :type "INDEX")))
-                ((symbol-function 'clutch--refresh-object-describe-metadata) #'ignore)
-                ((symbol-function 'clutch--show-object-describe-buffer)
-                 (lambda (_conn entry _params _product)
-                   (setq captured entry))))
-        (clutch-describe-dwim)
-        (should (equal resolved-prompt "Describe object: "))
-        (should (equal captured '(:name "IDX_A" :type "INDEX")))))))
-
-(ert-deftest clutch-test-render-object-describe-keeps-fqname-in-body-not-header ()
-  "Describe buffers should keep the fqname in the body title, not duplicate it in the header-line."
-  (with-temp-buffer
-    (cl-letf (((symbol-function 'clutch--bind-connection-context) #'ignore)
-              ((symbol-function 'clutch--icon) (lambda (&rest _) "[desc]"))
-              ((symbol-function 'clutch--object-describe-text)
-               (lambda (_conn _entry &optional _params)
-                 "PUBLIC.orders (TABLE)\n\nSummary\n  Name  orders")))
-      (clutch--render-object-describe
-       (make-clutch-test-conn)
-       '(:name "orders" :type "TABLE" :source-schema "PUBLIC"))
-      (should (string-match-p "PUBLIC.orders (TABLE)" (buffer-string)))
-      (should (string-match-p "\\[desc\\]" clutch-describe--header-base))
-      (should (string-match-p "show definition" clutch-describe--header-base))
-      (should-not (string-match-p "PUBLIC.orders" clutch-describe--header-base)))))
+  "Describe from an empty console puts the selected table in the body title."
+  (clutch-test--with-sqlite-connection conn
+    (clutch-db-query conn "CREATE TABLE orders (order_id INTEGER PRIMARY KEY)")
+    (save-window-excursion
+      (with-temp-buffer
+        (clutch-mode)
+        (setq-local clutch-connection conn)
+        (let* (prompt
+               (clutch--nerd-icons-availability nil)
+               (completing-read-function
+                (lambda (question collection &rest _)
+                  (setq prompt question)
+                  (car (all-completions "orders" collection))))
+               (view (call-interactively (key-binding (kbd "C-c C-d")))))
+          (unwind-protect
+              (with-current-buffer view
+                (should (equal prompt "Describe object: "))
+                (should (string-search "main.orders (TABLE)" (buffer-string)))
+                (should (string-search "order_id" (buffer-string)))
+                (should (string-search "▦" clutch-describe--header-base))
+                (should (string-search "Show definition" clutch-describe--header-base))
+                (should-not (string-search "main.orders" clutch-describe--header-base)))
+            (kill-buffer view)))))))
 
 (ert-deftest clutch-test-object-views-keep-their-sqlite-connection ()
   "Views with the same name stay with their originating SQLite connection."
@@ -608,8 +599,7 @@ The exact-name match only needs entries under the name's prefix."
   (let ((default-product (default-value 'sql-product))
         object-buffer)
     (unwind-protect
-        (cl-letf (((symbol-function 'clutch--ensure-connection) #'ignore)
-                  ((symbol-function 'clutch-db-object-definition)
+        (cl-letf (((symbol-function 'clutch-db-object-definition)
                    (lambda (_conn _entry)
                      "SELECT NVL(name, 0) FROM DUAL"))
                   ((symbol-function 'pop-to-buffer)
@@ -915,19 +905,13 @@ The exact-name match only needs entries under the name's prefix."
             (setq-local clutch-connection conn)
             (cl-letf (((symbol-function 'clutch-db-backend-key)
                        (lambda (_conn) 'oracle))
-                      ((symbol-function 'clutch-db-error-details)
-                       (lambda (_conn) details))
                       ((symbol-function 'clutch-db-column-details)
                        (lambda (_conn _table)
                          (signal 'clutch-db-error
                                  (list "ORA-12592: TNS:bad packet"
                                        details))))
                       ((symbol-function 'clutch--ensure-table-comment)
-                       (lambda (&rest _args) nil))
-                      ((symbol-function 'clutch--object-related-entries)
-                       (lambda (&rest _args) nil))
-                      ((symbol-function 'pop-to-buffer)
-                       (lambda (buf &rest _args) buf)))
+                       (lambda (&rest _args) nil)))
               (should-error
                (clutch-object-describe '(:name "USERS" :type "TABLE"))
                :type 'clutch-db-error)
