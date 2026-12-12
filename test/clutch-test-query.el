@@ -1616,7 +1616,7 @@ asks as a plain DELETE does."
                      (,mysql-default "SELECT id FROM items FOR # lock\nUPDATE")
                      (,mysql-nbe "SELECT id FROM items WHERE note = 'abc\\' FOR UPDATE")))
       (ert-info (sql)
-        (let (executed outcome)
+        (let (executed)
           (cl-letf (((symbol-function 'clutch-db-live-p) (lambda (_) t))
                     ((symbol-function 'clutch-db-query-async) (lambda (&rest _) nil))
                     ((symbol-function 'clutch-db-query)
@@ -1626,12 +1626,13 @@ asks as a plain DELETE does."
                         :connection conn
                         :columns '((:name "id" :type-category numeric))
                         :rows '((1)))))
-                    ((symbol-function 'clutch--prepare-row-identity-query)
-                     (lambda (_conn s) (list :sql s))))
-            (clutch--execute-statement-attempt sql conn t nil nil
-                                               (lambda (res) (setq outcome res))))
-          (should (equal executed (list sql)))
-          (should-not (plist-get outcome :server-pageable))))))
+                    ((symbol-function 'clutch-db-row-identity-candidates) #'ignore))
+            (clutch-test--with-result-buffer (" *locked rows*")
+              (clutch-test--execute-and-present sql conn)
+              (should (equal executed (list sql)))
+              (with-current-buffer " *locked rows*"
+                (should-not clutch--result-server-pageable)
+                (should-not clutch--result-server-rewritable))))))))
   (with-temp-buffer
     (insert "SELECT id FROM items FOR UPDATE")
     (goto-char (point-min))
@@ -3154,9 +3155,7 @@ backend refuses the cancel or fails to send it and the page then arrives."
             (should (string-match-p
                      "A query is running"
                      (error-message-string
-                      (should-error (clutch-edit--require-sql-staged-mutation
-                                     "Edit / re-edit")
-                                    :type 'user-error))))
+                      (should-error (clutch-result-edit-cell) :type 'user-error))))
             ;; An edit opened before the page load cannot be staged either.
             (should (string-match-p
                      "A query is running"

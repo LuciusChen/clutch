@@ -3064,7 +3064,9 @@ rollback on a replacement session as evidence about the dead session."
          (not (clutch--connection-alive-p clutch-connection)))
     (user-error
      "Connection dropped with an uncertain transaction outcome; reconnect and verify it")))
-  (clutch--ensure-connection))
+  (clutch--ensure-connection)
+  (unless (clutch-db-manual-commit-supported-p clutch-connection)
+    (user-error "Manual commit is not supported by this connection")))
 
 (defun clutch--refuse-in-auto-mode (conn)
   "Signal that a transaction command needs Manual mode on CONN.
@@ -3083,8 +3085,6 @@ If the backend reports an already failed transaction, mark it rolled back and
 signal that nothing was committed."
   (interactive)
   (clutch--ensure-transaction-connection)
-  (unless (clutch-db-manual-commit-supported-p clutch-connection)
-    (user-error "Manual commit is not supported by this connection"))
   (when (clutch--tx-uncertain-p clutch-connection)
     (user-error
      "Transaction state is uncertain; roll back or reconnect instead of committing"))
@@ -3117,8 +3117,6 @@ signal that nothing was committed."
   "Roll back the current transaction."
   (interactive)
   (clutch--ensure-transaction-connection)
-  (unless (clutch-db-manual-commit-supported-p clutch-connection)
-    (user-error "Manual commit is not supported by this connection"))
   (let ((uncertain (clutch--tx-uncertain-p clutch-connection))
         (before (clutch--namespace-before clutch-connection)))
     (unless (or (clutch-db-manual-commit-p clutch-connection)
@@ -3143,8 +3141,6 @@ manual-commit keeps a transaction begun with SQL open, with its
 uncommitted work, for \\[clutch-commit] or \\[clutch-rollback] to end."
   (interactive)
   (clutch--ensure-transaction-connection)
-  (unless (clutch-db-manual-commit-supported-p clutch-connection)
-    (user-error "Manual commit is not supported by this connection"))
   (let ((manual-now (clutch-db-manual-commit-p clutch-connection))
         (before (clutch--namespace-before clutch-connection)))
     (when (if manual-now

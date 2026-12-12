@@ -1461,14 +1461,15 @@ A doubled closing delimiter inside, as in \"a\"\"b\", stands for one."
     (when (> (length parts) 2)
       (clutch-db-sql--unquote-identifier (nth (- (length parts) 3) parts)))))
 
-(defun clutch-db-sql--source-table-token (sql &optional simple-only dialect)
+(defun clutch-db-sql--source-table-token (sql &optional simple-only dialect from-pos)
   "Return the top-level source table token for SQL under DIALECT, or nil.
 When SIMPLE-ONLY is non-nil, require a direct single-table SELECT.  Derived
 tables, joins, comma joins, CTEs, UNION/INTERSECT/EXCEPT, and other ambiguous
-relations return nil.  The returned token preserves identifier quoting."
-  (let* ((normalized (clutch-db-sql-normalize sql dialect))
-         (from-pos (clutch-db-sql-find-top-level-clause
-                    normalized "FROM" nil dialect)))
+relations return nil.  The returned token preserves identifier quoting.
+When supplied, FROM-POS points at the outer FROM in already normalized SQL."
+  (let* ((normalized (if from-pos sql (clutch-db-sql-normalize sql dialect)))
+         (from-pos (or from-pos (clutch-db-sql-find-top-level-clause
+                                 normalized "FROM" nil dialect))))
     (when from-pos
       (pcase-let* ((`(,start ,end)
                     (clutch-db-sql-from-body-range normalized from-pos dialect))
@@ -1866,6 +1867,22 @@ Return non-nil when started, nil without calling CALLBACK when unsupported."
     (if error
         (when errback (funcall errback (clutch-db--error-message error)))
       (funcall callback data))))
+
+(defun clutch-db--table-relations-async (fetch conn table schema callback errback continue)
+  "Use FETCH for columns and outgoing keys, then read incoming keys.
+CONN, TABLE, SCHEMA, CALLBACK, ERRBACK and CONTINUE have the same meaning
+as in `clutch-db-table-relations-async'."
+  (funcall fetch conn table schema
+           (clutch-db--metadata-outcome
+            (lambda (metadata)
+              (clutch-db-referencing-keys-async
+               conn table
+               (lambda (incoming)
+                 (funcall callback (plist-put metadata :referencing-keys incoming)))
+               errback schema nil continue))
+            errback)
+           continue)
+  t)
 
 (defun clutch-db--metadata-request-series (send requests decode callback continue)
   "Run metadata REQUESTS through asynchronous SEND, then DECODE.

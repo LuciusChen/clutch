@@ -1318,27 +1318,20 @@ Keywords inside a function body are literal text, not clauses."
 
 (ert-deftest clutch-test-server-rewritable-result-contract ()
   "Server rewrites should need a simple query of one relation, a CTE included."
-  (let ((columns '((:name "id") (:name "name"))))
-    (dolist (case
-             '(("SELECT id, name FROM t" t)
-               ("WITH x AS (SELECT id, name FROM t) SELECT id, name FROM x" t)
-               ("WITH x AS (SELECT id, name FROM t ORDER BY id LIMIT 9) SELECT * FROM x ORDER BY id" t)
-               ("WITH x AS (SELECT id, name FROM t) SELECT id, name FROM x LIMIT 5" nil)
-               ("WITH x AS (SELECT id, name FROM t) SELECT id, max(name) FROM x GROUP BY id" nil)
-               ("WITH x AS (SELECT id, name FROM t) SELECT x.id, y.name FROM x JOIN x y ON y.id = x.id" nil)))
-      (pcase-let ((`(,sql ,expected) case))
-        (ert-info (sql)
-          (should (eq (and (clutch--server-rewritable-result-p sql columns) t)
-                      expected)))))
-    (should-not (clutch--server-rewritable-result-p
-                 "WITH x AS (SELECT id, name FROM t) SELECT id, name AS id FROM x"
-                 '((:name "id") (:name "id"))))
-    (should-not (clutch--server-rewritable-result-p
-                 "SELECT id, id + 1 FROM t"
-                 '((:name "id") (:name ""))))
-    (should-not (clutch--server-rewritable-result-p
-                 "SELECT id, name FROM t FOR UPDATE"
-                 columns))))
+  (pcase-dolist (`(,sql ,expected)
+                 '(("SELECT id, name FROM t" t)
+                   ("WITH x AS (SELECT id, name FROM t) SELECT id, name FROM x" t)
+                   ("WITH x AS (SELECT id, name FROM t ORDER BY id LIMIT 9) SELECT * FROM x ORDER BY id" t)
+                   ("WITH x AS (SELECT id, name FROM t) SELECT id, name FROM x LIMIT 5" nil)
+                   ("WITH x AS (SELECT id, name FROM t) SELECT id, max(name) FROM x GROUP BY id" nil)
+                   ("WITH x AS (SELECT id, name FROM t) SELECT x.id, y.name FROM x JOIN x y ON y.id = x.id" nil)
+                   ("WITH x AS (SELECT id, name FROM t) SELECT id, name AS id FROM x" nil)
+                   ("SELECT id, id + 1 AS \"\" FROM t" nil)))
+    (ert-info (sql)
+      (clutch-test--with-sqlite-result (_conn _result)
+          '("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"
+            "INSERT INTO t VALUES (1, 'Ann')") sql
+        (should (eq (and clutch--result-server-rewritable t) expected))))))
 
 (ert-deftest clutch-test-count-filtered-ordered-query-strips-inner-order-by ()
   "COUNT over filtered SQL should not keep an invalid inner ORDER BY."
@@ -1904,63 +1897,32 @@ Structure is not interpreted here; callers confirm depth and literals through
               (should (equal captured '("name")))
               (should (= deferred-requests 1)))))))))
 
-(ert-deftest clutch-test-native-sql-capf-does-not-cache-unknown-table ()
-  "Native SQL CAPF should not turn a parsed typo into a cached table."
-  (clutch-test--with-isolated-metadata-caches
-    (let* ((conn 'fake-conn)
-           (schema (make-hash-table :test 'equal))
-           (missing (make-symbol "missing")))
-      (puthash "users" nil schema)
-      (puthash conn schema clutch--schema-cache)
-      (with-temp-buffer
-        (clutch-mode)
-        (setq-local clutch-connection conn)
-        (insert "select * from typo_table where nam")
-        (goto-char (point-min))
-        (search-forward "nam")
-        (cl-letf (((symbol-function 'clutch-db-completion-deferred-columns-p)
-                   (lambda (_conn) t))
-                  ((symbol-function 'clutch-db-live-p)
-                   (lambda (_conn) t))
-                  ((symbol-function 'clutch-db-busy-p)
-                   (lambda (_conn) nil))
-                  ((symbol-function 'clutch-db-list-columns-async)
-                   (lambda (_conn table callback &optional _errback)
-                     (should (equal table "typo_table"))
-                     (funcall callback nil)
-                     'fake-timer)))
-          (completion-at-point)
-          (should (eq (gethash "typo_table" schema missing) missing)))))))
-
 (ert-deftest clutch-test-native-sql-capf-does-not-retry-failed-column-load ()
-  "Native SQL CAPF should leave failed metadata idle until schema refresh."
+  "Only request columns after correcting the table name, and only once on failure."
   (clutch-test--with-isolated-metadata-caches
-    (let* ((conn 'fake-conn)
-           (schema (make-hash-table :test 'equal))
-           (requests 0))
+    (let ((schema (make-hash-table :test 'equal))
+          requests)
       (puthash "users" nil schema)
-      (puthash conn schema clutch--schema-cache)
       (with-temp-buffer
         (clutch-mode)
-        (setq-local clutch-connection conn)
-        (insert "select * from users where nam")
-        (goto-char (point-min))
-        (search-forward "nam")
+        (setq-local clutch-connection (make-clutch-test-conn))
+        (puthash clutch-connection schema clutch--schema-cache)
         (cl-letf (((symbol-function 'clutch-db-completion-deferred-columns-p)
                    (lambda (_conn) t))
-                  ((symbol-function 'clutch-db-live-p)
-                   (lambda (_conn) t))
-                  ((symbol-function 'clutch-db-busy-p)
-                   (lambda (_conn) nil))
                   ((symbol-function 'clutch-db-list-columns-async)
                    (lambda (_conn table _callback &optional errback)
-                     (should (equal table "users"))
-                     (cl-incf requests)
+                     (push table requests)
                      (funcall errback "permission denied")
-                     'fake-timer)))
+                     t)))
+          (insert "select * from typo_table where nam")
+          (completion-at-point)
+          (should-not requests)
+          (should (eq (gethash "typo_table" schema 'missing) 'missing))
+          (erase-buffer)
+          (insert "select * from users where nam")
           (completion-at-point)
           (completion-at-point)
-          (should (= requests 1)))))))
+          (should (equal requests '("users"))))))))
 
 (ert-deftest clutch-test-completion-at-point-uses-current-columns-at-empty-sql-slots ()
   "CAPF should complete visible columns at empty SQL expression positions."

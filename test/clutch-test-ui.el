@@ -1128,8 +1128,10 @@ standard syntax table, which let keywords match inside identifiers."
         (should (equal (clutch-db-sql-source-table
                         "SELECT id, valid_from FROM prices")
                        "prices"))
-        (should (clutch--row-identity-augmentable-sql-p
-                 "SELECT * FROM t WHERE group_id = 3" "t"))
+        (should (plist-get (clutch--prepare-row-identity-query
+                            (make-clutch-test-conn :table "t")
+                            "SELECT * FROM t WHERE group_id = 3")
+                           :simple-select))
         (should-not (clutch-db-sql-has-top-level-row-limit-p
                      "SELECT credit_limit FROM accounts"))
         (should (equal (clutch--high-risk-query-reason
@@ -1425,8 +1427,7 @@ table with its schema."
         (identity '(:kind primary-key :name "PRIMARY"
                     :table "REPORTS" :source-token "APP.reports"
                     :columns ("ID") :indices (0) :source-indices (0))))
-    (cl-letf (((symbol-function 'clutch--connection-alive-p) #'always)
-              ((symbol-function 'clutch--ensure-column-details)
+    (cl-letf (((symbol-function 'clutch--ensure-column-details)
                (lambda (_conn _table &optional _strict)
                  '((:name "ID" :backend-type "NUMBER")
                    (:name "STATUS" :backend-type "VARCHAR2" :default "'new'")
@@ -1469,8 +1470,7 @@ table with its schema."
         (identity '(:kind row-locator :name "ROWID"
                     :table "DOCUMENTS" :where-sql "ROWID = ?"
                     :indices (2))))
-    (cl-letf (((symbol-function 'clutch--connection-alive-p) #'always)
-              ((symbol-function 'clutch--ensure-column-details)
+    (cl-letf (((symbol-function 'clutch--ensure-column-details)
                (lambda (_conn _table &optional _strict)
                  (clutch-jdbc--normalize-column-details
                   '((:name "CONTENT" :type "BLOB")
@@ -1524,8 +1524,7 @@ table with its schema."
             (clutch--result-column-defs (list column))
             (identity (list :kind 'primary-key :name "PRIMARY"
                             :table table :columns (list key) :indices '(1))))
-        (cl-letf (((symbol-function 'clutch--connection-alive-p) #'always)
-                  ((symbol-function 'clutch--ensure-column-details)
+        (cl-letf (((symbol-function 'clutch--ensure-column-details)
                    (lambda (_conn _table &optional _strict) (list canonical))))
           (pcase-let ((`(,sql . ,_)
                        (clutch-result--build-update-stmt
@@ -1612,25 +1611,19 @@ table with its schema."
 
 (ert-deftest clutch-test-writable-projection-requires-direct-source-columns ()
   "Computed and uncertain projections must stay read-only."
-  (should (eq (clutch--writable-select-projection nil "SELECT * FROM products")
-              'star))
-  (should (eq (clutch--writable-select-projection nil "SELECT p.* FROM products p")
-              'star))
-  (should (equal (clutch--writable-select-projection
-                  nil "SELECT p.price, id FROM products p")
-                 '("price" "id")))
-  (should (equal (clutch--writable-select-projection
-                  nil "SELECT price AS retail_price FROM products")
-                 '("price")))
-  (should (equal (clutch--writable-select-projection
-                  nil "SELECT price * 1.2 AS price, id FROM products")
-                 '(nil "id")))
-  (should (equal (clutch--writable-select-projection
-                  nil "SELECT price retail_price FROM products")
-                 '(nil)))
-  (should (equal (clutch--writable-select-projection
-                  nil "SELECT p.*, p.price AS cost FROM products p" "products")
-                 '(star "price")))
+  (let ((conn (make-clutch-test-conn :table "products")))
+    (pcase-dolist (`(,sql ,expected)
+                   '(("SELECT * FROM products" star)
+                     ("SELECT p.* FROM products p" star)
+                     ("SELECT p.price, id FROM products p" ("price" "id"))
+                     ("SELECT price AS retail_price FROM products" ("price"))
+                     ("SELECT price * 1.2 AS price, id FROM products" (nil "id"))
+                     ("SELECT price retail_price FROM products" (nil))
+                     ("SELECT p.*, p.price AS cost FROM products p" (star "price"))))
+      (ert-info (sql)
+        (should (equal (plist-get (clutch--prepare-row-identity-query conn sql)
+                                  :writable-projection)
+                       expected)))))
   (let* ((prep '(:hidden-aliases ("clutch__rid_0")
                  :writable-projection (nil "id")))
          (defs (clutch--apply-row-identity-column-metadata
@@ -2164,7 +2157,7 @@ Point left behind made the next cell command scroll back to it."
         (result (make-clutch-db-result
                  :columns '((:name "id" :type-category numeric))
                  :rows '((1)))))
-    (dolist (case '(("SELECT * FROM orders" (:table "orders") nil)
+    (dolist (case '(("SELECT * FROM orders" (:table "orders" :simple-select t) nil)
                     ("SELECT * FROM (SELECT * FROM orders) AS _clutch_filter WHERE id = 1"
                      (:table "_clutch_filter")
                      (:server-pageable t :server-rewritable t :source-table "orders"))))
