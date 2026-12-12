@@ -11,75 +11,10 @@
   (require 'clutch-test-backends))
 
 (defvar mysql-tls-verify-server)
-(defvar clutch-test-backend)
-(defvar clutch-test-host)
-(defvar clutch-test-port)
-(defvar clutch-test-user)
-(defvar clutch-test-password)
-(defvar clutch-test-database)
-(defvar clutch-test-url)
-(defvar clutch-test-display-name)
-(defvar clutch-test-props)
-(defvar clutch-test-driver-class nil)
 (defvar clutch--result-server-pageable)
 (defvar clutch--result-server-rewritable)
 
 ;;;; Live integration tests
-
-
-(defun clutch-test--live-connect-params ()
-  "Return connection params for `clutch-test--with-conn'."
-  (let ((params (if clutch-test-url
-                    (list :url clutch-test-url)
-                  (list :host clutch-test-host
-                        :port clutch-test-port
-                        :database clutch-test-database))))
-    (when clutch-test-user
-      (setq params (plist-put params :user clutch-test-user)))
-    (when clutch-test-password
-      (setq params (plist-put params :password clutch-test-password)))
-    (when clutch-test-display-name
-      (setq params (plist-put params :display-name clutch-test-display-name)))
-    (when clutch-test-driver-class
-      (setq params (plist-put params :driver-class clutch-test-driver-class)))
-    (when clutch-test-props
-      (setq params (plist-put params :props clutch-test-props)))
-    params))
-
-(ert-deftest clutch-test-live-connect-params-pass-driver-options ()
-  "Generic JDBC live params should pass an optional driver class."
-  :tags '(:clutch-live)
-  (let ((clutch-test-url "jdbc:duckdb:/tmp/clutch-test.duckdb")
-        (clutch-test-host nil)
-        (clutch-test-port nil)
-        (clutch-test-user nil)
-        (clutch-test-password nil)
-        (clutch-test-database nil)
-        (clutch-test-display-name "DuckDB")
-        (clutch-test-driver-class "org.duckdb.DuckDBDriver")
-        (clutch-test-props nil))
-    (let ((params (clutch-test--live-connect-params)))
-      (should (equal (plist-get params :driver-class)
-                     "org.duckdb.DuckDBDriver")))
-    (let ((clutch-test-driver-class nil))
-      (should-not
-       (plist-member (clutch-test--live-connect-params) :driver-class)))))
-
-(defun clutch-test--live-column-name (name)
-  "Return NAME using the live backend's metadata identifier case."
-  (if (clutch-test-live-backend-capability-p :uppercase-identifiers)
-      (upcase name)
-    name))
-
-(ert-deftest clutch-test-live-column-name-follows-backend-metadata-case ()
-  "Synthetic live rows should use the backend's metadata identifier case."
-  :tags '(:clutch-live)
-  (let ((clutch-test-backend 'oracle)
-        (clutch-test-url nil))
-    (should (equal (clutch-test--live-column-name "name") "NAME")))
-  (let ((clutch-test-backend 'mysql)
-        (clutch-test-url nil))
-    (should (equal (clutch-test--live-column-name "name") "name"))))
 
 (defun clutch-test--clickhouse-live-p ()
   "Return non-nil when live tests target ClickHouse."
@@ -2821,10 +2756,7 @@ throughout."
 	                      (string-match-p "FETCH" paged-upper))))
 	        (should (= (length rows) 2)))
 	      (let* ((sort-column
-                      (if (clutch-test-live-backend-capability-p
-                           :uppercase-identifiers)
-                          "ID"
-                        "id"))
+                      (clutch-test--live-column-name "id"))
 	             (paged (clutch-db-build-paged-sql
 	                     conn base-sql 0 2 (cons sort-column "DESC")))
 	             (rows (clutch-db-result-rows
@@ -3299,7 +3231,7 @@ output, as a remote file does, and keeps every row in order."
              table '((id int primary) (name string) (score int))))
            (insert-sql
             (format
-             "INSERT INTO %s (id, name, score) VALUES (1, 'ann', 10), (2, 'bob', 20), (3, 'cam', 30), (4, 'dan', 40), (5, 'eve', 50)"
+             "INSERT INTO %s (id, name, score) VALUES (1, 'ann', 20), (2, 'bob', 10), (3, 'cam', 30), (4, 'dan', 40), (5, 'eve', 50)"
              table))
            (select-sqls
             (list (format "SELECT id, name, score FROM %s ORDER BY id" table)
@@ -3360,11 +3292,9 @@ output, as a remote file does, and keeps every row in order."
                              (should (= 2 (length (clutch--result-display-rows))))
                              (should-not (string-match-p "No matches"
                                                          (buffer-string)))))))
-                      (let ((score-column
-                             (cl-find "score" clutch--result-columns
-                                      :test #'string-equal-ignore-case)))
-                        (should score-column)
-                        (clutch-result--sort score-column t)
+                      (dotimes (_ 2)
+                        (clutch--goto-cell 0 2)
+                        (call-interactively (key-binding (kbd "s")))
                         (clutch-test--await-queries))
                       (should (equal (clutch-test--live-row-ids clutch--result-rows)
                                      '(5 4)))
@@ -3374,7 +3304,7 @@ output, as a remote file does, and keeps every row in order."
                       (should (= clutch--page-current 1))
                       (should clutch--page-has-more)
                       (should (equal (clutch-test--live-row-ids clutch--result-rows)
-                                     '(3 2)))
+                                     '(3 1)))
                       (let ((score-column
                              (cl-find "score" clutch--result-columns
                                       :test #'string-equal-ignore-case)))

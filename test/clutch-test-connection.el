@@ -2163,6 +2163,7 @@ candidate, and a finished key completion adds its colon."
 
 (ert-deftest clutch-test-mongodb-completion-defers-uncached-field-sampling ()
   "Installed MongoDB CAPF loads fields through the asynchronous client."
+  (require 'mongodb)
   (clutch-test--with-isolated-metadata-caches
     (let* ((schema (make-hash-table :test 'equal))
            (conn (make-clutch-mongodb-conn :database "test" :client 'client))
@@ -2181,8 +2182,7 @@ candidate, and a finished key completion adds its colon."
                    (should (equal collection "orders"))
                    (setq pending reply)))
                 ((symbol-function 'run-with-idle-timer)
-                 (lambda (&rest _) (ert-fail "Synchronous idle fallback")))
-                ((symbol-function 'completion-in-region) (lambda (&rest _) t)))
+                 (lambda (&rest _) (ert-fail "Synchronous idle fallback"))))
         (with-temp-buffer
           (clutch-mongodb-mode)
           (setq-local clutch-connection conn)

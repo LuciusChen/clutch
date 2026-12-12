@@ -620,9 +620,8 @@ and a `?' inside a dollar-quoted function body is part of the body."
     (let ((batches '((:rows (("alpha" 17) ("beta" 23)) :done nil)
                      (:rows (("omega" -9)) :done t)))
           (conn (make-clutch-jdbc-conn :params '(:rpc-timeout 30))))
-      (cl-letf (((symbol-function 'clutch-jdbc--ensure-agent) #'ignore)
-                ((symbol-function 'clutch-jdbc--rpc-on-conn)
-                 (lambda (_conn op params &optional _timeout-seconds)
+      (cl-letf (((symbol-function 'clutch-jdbc--rpc-on-conn)
+                 (lambda (_conn op params)
                    (should (equal op "fetch"))
                    (should (= (alist-get 'cursor-id params) 9))
                    (pop batches))))
@@ -632,9 +631,8 @@ and a `?' inside a dollar-quoted function body is part of the body."
     (let ((conn (make-clutch-jdbc-conn :params '(:rpc-timeout 15
                                                  :query-timeout 16)))
           captured-op captured-params)
-      (cl-letf (((symbol-function 'clutch-jdbc--ensure-agent) #'ignore)
-                ((symbol-function 'clutch-jdbc--rpc-on-conn)
-                 (lambda (_conn op params &optional _timeout-seconds)
+      (cl-letf (((symbol-function 'clutch-jdbc--rpc-on-conn)
+                 (lambda (_conn op params)
                    (setq captured-op op
                          captured-params params)
                    '(:rows nil :done t))))
@@ -645,9 +643,8 @@ and a `?' inside a dollar-quoted function body is part of the body."
   (ert-info ("fetches within the RPC budget when the connection has no limit")
     (let ((conn (make-clutch-jdbc-conn :params '(:rpc-timeout 15)))
           captured-params)
-      (cl-letf (((symbol-function 'clutch-jdbc--ensure-agent) #'ignore)
-                ((symbol-function 'clutch-jdbc--rpc-on-conn)
-                 (lambda (_conn _op params &optional _timeout-seconds)
+      (cl-letf (((symbol-function 'clutch-jdbc--rpc-on-conn)
+                 (lambda (_conn _op params)
                    (setq captured-params params)
                    '(:rows nil :done t))))
         (clutch-jdbc--fetch-all conn 9)
@@ -666,74 +663,45 @@ and a `?' inside a dollar-quoted function body is part of the body."
 
 (ert-deftest clutch-db-test-jdbc-connect-timeout-contract ()
   "JDBC connect should keep explicit and default timeout phases separate."
-  (ert-info ("explicit timeouts, query timeout from its default")
-    (let ((clutch-jdbc-oracle-manual-commit t)
-          (clutch-jdbc-validate-after-idle-seconds 123)
-          (clutch-query-timeout-seconds 88)
-          captured-op captured-params captured-timeout)
-      (cl-letf (((symbol-function 'clutch-jdbc--setup-prerequisites) #'ignore)
-                ((symbol-function 'clutch-jdbc--ensure-agent) #'ignore)
-                ((symbol-function 'clutch-jdbc--rpc)
-                 (lambda (_conn op params &optional timeout-seconds)
-                   (setq captured-op op
-                         captured-params params
-                         captured-timeout timeout-seconds)
-                   '(:conn-id 7))))
-        (let ((conn (clutch-db-jdbc-connect
-                     'oracle
-                     '(:host "db"
-                       :port 1521
-                       :database "svc"
-                       :user "scott"
-                       :password "tiger"
-                       :connect-timeout 7
-                       :read-idle-timeout 23
-                       :rpc-timeout 41))))
-          (should (equal captured-op "connect"))
-          (should (= captured-timeout 41))
-          (should (equal (alist-get 'driver-class captured-params)
-                         "oracle.jdbc.OracleDriver"))
-          (should (eq (alist-get 'auto-commit captured-params)
-                      clutch-jdbc--json-false))
-          (should (= (alist-get 'connect-timeout-seconds captured-params) 7))
-          (should (= (alist-get 'network-timeout-seconds captured-params) 23))
-          (should (= (alist-get 'validate-after-idle-seconds captured-params)
-                     123))
-          (should (= (plist-get (clutch-jdbc-conn-params conn) :rpc-timeout) 41))
-          (should (= (plist-get (clutch-jdbc-conn-params conn) :query-timeout)
-                     88))
-          (should (= (clutch-jdbc-conn-conn-id conn) 7))))))
-  (ert-info ("default timeouts")
-    (let ((clutch-connect-timeout-seconds 10)
-          (clutch-read-idle-timeout-seconds 30)
-          (clutch-query-timeout-seconds 20)
-          (clutch-jdbc-rpc-timeout-seconds 41)
-          captured-timeout captured-params conn)
-      (cl-letf (((symbol-function 'clutch-jdbc--setup-prerequisites) #'ignore)
-                ((symbol-function 'clutch-jdbc--ensure-agent) #'ignore)
-                ((symbol-function 'clutch-jdbc--rpc)
-                 (lambda (_conn _op params &optional timeout-seconds)
-                   (setq captured-params params
-                         captured-timeout timeout-seconds)
-                   '(:conn-id 7))))
-        (setq conn
-              (clutch-db-jdbc-connect
-               'oracle
-               '(:host "db" :port 1521 :database "svc"
-                 :user "scott" :password "tiger")))
-        (should (= captured-timeout 41))
-        (should (equal (alist-get 'driver-class captured-params)
-                       "oracle.jdbc.OracleDriver"))
-        (should (= (alist-get 'connect-timeout-seconds captured-params) 10))
-        (should (= (alist-get 'network-timeout-seconds captured-params) 30))
-        (should (= (plist-get (clutch-jdbc-conn-params conn) :connect-timeout)
-                   10))
-        (should (= (plist-get (clutch-jdbc-conn-params conn) :read-idle-timeout)
-                   30))
-        (should (= (plist-get (clutch-jdbc-conn-params conn) :query-timeout)
-                   20))
-        (should (= (plist-get (clutch-jdbc-conn-params conn) :rpc-timeout)
-                   41)))))
+  (pcase-dolist (`(,overrides ,connect ,idle ,rpc)
+                 '(((:connect-timeout 7 :read-idle-timeout 23 :rpc-timeout 41) 7 23 41)
+                   (nil 10 30 37)))
+    (ert-info ((format "Timeout overrides: %S" overrides))
+      (let ((clutch-connect-timeout-seconds 10)
+            (clutch-read-idle-timeout-seconds 30)
+            (clutch-query-timeout-seconds 88)
+            (clutch-jdbc-rpc-timeout-seconds 37)
+            (clutch-jdbc-oracle-manual-commit t)
+            (clutch-jdbc-validate-after-idle-seconds 123)
+            (clutch-jdbc--connections-by-id (make-hash-table :test 'eql))
+            sent wait-timeout)
+        (cl-letf (((symbol-function 'clutch-jdbc--setup-prerequisites) #'ignore)
+                  ((symbol-function 'clutch-jdbc--ensure-agent) #'ignore)
+                  ((symbol-function 'clutch-jdbc--send)
+                   (lambda (op params)
+                     (should (equal op "connect"))
+                     (setq sent params)
+                     1))
+                  ((symbol-function 'clutch-jdbc--recv-response)
+                   (lambda (_id timeout &rest _)
+                     (setq wait-timeout timeout)
+                     '(:ok t :result (:conn-id 7)))))
+          (let* ((conn (clutch-db-jdbc-connect
+                        'oracle (append '(:host "db" :port 1521 :database "svc"
+                                          :user "scott" :password "tiger")
+                                        overrides)))
+                 (params (clutch-jdbc-conn-params conn)))
+            (should (equal wait-timeout rpc))
+            (should (equal (alist-get 'driver-class sent) "oracle.jdbc.OracleDriver"))
+            (should (eq (alist-get 'auto-commit sent) clutch-jdbc--json-false))
+            (should (= (alist-get 'connect-timeout-seconds sent) connect))
+            (should (= (alist-get 'network-timeout-seconds sent) idle))
+            (should (= (alist-get 'validate-after-idle-seconds sent) 123))
+            (should (= (plist-get params :connect-timeout) connect))
+            (should (= (plist-get params :read-idle-timeout) idle))
+            (should (= (plist-get params :query-timeout) 88))
+            (should (= (plist-get params :rpc-timeout) rpc))
+            (should (= (clutch-jdbc-conn-conn-id conn) 7)))))))
   (ert-info ("invalid idle validation intervals")
     (dolist (value '(-1 1.5 "300"))
       (let ((clutch-jdbc-validate-after-idle-seconds value))
@@ -876,9 +844,8 @@ and a `?' inside a dollar-quoted function body is part of the body."
                                  (plist-get case :query-timeout))))
             captured-op
             captured-params)
-        (cl-letf (((symbol-function 'clutch-jdbc--ensure-agent) #'ignore)
-                  ((symbol-function 'clutch-jdbc--rpc-on-conn)
-                   (lambda (_conn op params &optional _timeout-seconds)
+        (cl-letf (((symbol-function 'clutch-jdbc--rpc-on-conn)
+                   (lambda (_conn op params)
                      (setq captured-op op
                            captured-params params)
                      (list :type "dml"
@@ -1127,7 +1094,7 @@ or a USE the automatic reconnect lost the schema."
                          (signal 'quit nil)
                        (signal 'clutch-db-error '("Database does not exist")))))
                   ((symbol-function 'clutch-jdbc--rpc-on-conn)
-                   (lambda (_conn _op _params &optional _timeout-seconds)
+                   (lambda (_conn _op _params)
                      (if (eq (plist-get case :signal) 'quit)
                          (signal 'quit nil)
                        (signal 'clutch-db-error '("Database does not exist")))))
@@ -1251,7 +1218,7 @@ tracks, and a disconnect no longer asked first."
                :params '(:driver sqlserver :rpc-timeout 12)))
         captured-op captured-params)
     (cl-letf (((symbol-function 'clutch-jdbc--rpc-on-conn)
-               (lambda (actual-conn op params &optional _timeout)
+               (lambda (actual-conn op params)
                  (should (eq actual-conn conn))
                  (setq captured-op op
                        captured-params params)
@@ -2302,11 +2269,7 @@ order, and a table is found as referenced however its name is cased."
   (let ((conn (make-clutch-jdbc-conn :conn-id 4
                                      :params '(:driver oracle
                                                :schema "CLUTCH"))))
-    (cl-letf (((symbol-function 'clutch-db-primary-key-columns)
-               (lambda (_conn _table) nil))
-              ((symbol-function 'clutch-jdbc--unique-not-null-identities)
-               (lambda (_conn _table) nil))
-              ((symbol-function 'clutch-jdbc--rpc)
+    (cl-letf (((symbol-function 'clutch-jdbc--rpc)
                (lambda (_conn _op params)
                  (should (equal (alist-get 'prefix params) "ALL_TABLES"))
                  '(:tables ((:name "ALL_TABLES" :type "PUBLIC SYNONYM"
@@ -2324,7 +2287,7 @@ order, and a table is found as referenced however its name is cased."
               ((symbol-function 'clutch-jdbc--rpc-on-conn)
                (lambda (&rest _) (ert-fail "Schema refresh waited synchronously")))
               ((symbol-function 'clutch-jdbc--rpc-async)
-               (lambda (op _params callback &rest _)
+               (lambda (_conn op _params callback &rest _)
                  (push (cons op callback) pending)
                  42)))
       (should (clutch-db-refresh-schema-async
@@ -2366,7 +2329,7 @@ order, and a table is found as referenced however its name is cased."
                                                :schema "APP")))
         captured-op captured-params callback-result)
     (cl-letf (((symbol-function 'clutch-jdbc--rpc-async)
-               (lambda (op params callback &optional _errback _timeout _conn)
+               (lambda (_conn op params callback &optional _errback)
                  (setq captured-op op)
                  (setq captured-params params)
                  (funcall callback
@@ -2701,7 +2664,7 @@ order, and a table is found as referenced however its name is cased."
                                      :params '(:driver oracle :user "scott")))
         callback-result)
     (cl-letf (((symbol-function 'clutch-jdbc--rpc-async)
-               (lambda (_op _params callback &optional _errback _timeout _conn)
+               (lambda (_conn _op _params callback &optional _errback)
                  (funcall callback
                           '(:columns ((:name "ID" :type "NUMBER")
                                       (:name "NAME" :type "VARCHAR2"))))
@@ -4048,7 +4011,7 @@ old database, while Clutch showed and listed the new one."
       (cl-letf (((symbol-function 'clutch-jdbc--rpc)
                  (lambda (_conn op params &optional _timeout) (reply op params)))
                 ((symbol-function 'clutch-jdbc--rpc-async)
-                 (lambda (op params callback &rest _)
+                 (lambda (_conn op params callback &rest _)
                    (funcall callback (reply op params))
                    t)))
         (dolist (async '(nil t))
@@ -4092,7 +4055,7 @@ table of the same name in the connection's own scope answered for it."
                      ("get-foreign-keys" '(:foreign-keys nil))
                      ("get-columns" '(:columns ((:name "id" :type "INT")))))))
                 ((symbol-function 'clutch-jdbc--rpc-async)
-                 (lambda (op params callback &rest _)
+                 (lambda (_conn op params callback &rest _)
                    (note op params)
                    (funcall callback (if (equal op "get-columns")
                                          '(:columns ((:name "id" :type "INT")))
@@ -4138,7 +4101,7 @@ connection's own schema.  A driver without schemas reports an empty one."
     (dolist (cancel '(nil t))
       (let ((continue t) calls pending metadata failure)
         (cl-letf (((symbol-function 'clutch-jdbc--rpc-async)
-                   (lambda (op params callback &rest _)
+                   (lambda (_conn op params callback &rest _)
                      (should (equal (alist-get 'schema params)
                                     (if (equal op "get-columns") "side\\_1" "side_1")))
                      (should (equal (alist-get 'catalog params) "other"))
@@ -4205,62 +4168,25 @@ connection's own schema.  A driver without schemas reports an empty one."
         (should (equal (sort (copy-sequence result) #'string<)
                        '("USERS" "USER_ROLES")))))))
 
-(ert-deftest clutch-db-test-jdbc-rpc-async-times-out-and-cleans-up ()
-  "Async JDBC RPC should call ERRBACK and clear state on timeout."
-  (let ((clutch-jdbc--agent-process 'fake-proc)
-        (buf (generate-new-buffer " *clutch-jdbc-async-timeout-test*"))
-        (clutch-jdbc--async-callbacks (make-hash-table :test 'eql))
-        (clutch-jdbc-rpc-timeout-seconds 1)
-        timeout-message
-        timer-fn)
-    (unwind-protect
-        (cl-letf (((symbol-function 'clutch-jdbc--ensure-agent) #'ignore)
-                  ((symbol-function 'clutch-jdbc--send)
-                   (lambda (_op _params) 77))
-                  ((symbol-function 'process-buffer) (lambda (_proc) buf))
-                  ((symbol-function 'run-at-time)
-                   (lambda (_secs _repeat fn)
-                     (setq timer-fn fn)
-                     'fake-timer)))
-          (clutch-jdbc--rpc-async
-           "get-tables" '((conn-id . 1))
-           #'ignore
-           (lambda (message)
-             (setq timeout-message message)))
-          (funcall timer-fn)
-          (should (string-match-p "timeout waiting for async response" timeout-message))
-          (should-not (gethash 77 clutch-jdbc--async-callbacks))
-          (clutch-jdbc--agent-filter 'fake-proc "{\"id\":77,\"ok\":true}\n"))
-      (when (buffer-live-p buf)
-        (kill-buffer buf)))))
-
 (ert-deftest clutch-db-test-jdbc-dispatch-async-response-remembers-conn-scoped-errors ()
   "Async JDBC failures should remember diagnostics and call ERRBACK."
-  (let ((clutch-jdbc--async-callbacks (make-hash-table :test 'eql))
-        remembered
-        errback-message)
-    (puthash 77 (list :errback (lambda (message)
-                                 (setq errback-message message))
-                      :conn 'conn-77
-                      :op 'get-tables)
-             clutch-jdbc--async-callbacks)
-    (cl-letf (((symbol-function 'run-at-time)
-               (lambda (_secs _repeat fn &rest args)
-                 (apply fn args)
-                 nil))
-              ((symbol-function 'clutch-jdbc--remember-error-response)
-               (lambda (conn op response)
-                 (setq remembered (list conn op response))))
-              ((symbol-function 'message)
-               (lambda (&rest _args) nil)))
-      (should (clutch-jdbc--dispatch-async-response
-               `(:id 77 :ok ,clutch-jdbc--json-false :error "metadata blew up")))
-      (should (equal remembered
-                     `(conn-77 get-tables
-                               (:id 77 :ok
-                                ,clutch-jdbc--json-false
-                                :error "metadata blew up"))))
-      (should (equal errback-message "metadata blew up")))))
+  (let* ((conn (make-clutch-jdbc-conn :conn-id 7 :process 'proc
+                                      :params '(:rpc-timeout 1)))
+         (clutch-jdbc--agent-process 'proc)
+         (clutch-jdbc--connections-by-id (make-hash-table :test 'eql))
+         (clutch-jdbc--async-callbacks (make-hash-table :test 'eql))
+         errback-message)
+    (puthash 7 conn clutch-jdbc--connections-by-id)
+    (cl-letf (((symbol-function 'process-live-p) #'always)
+              ((symbol-function 'clutch-jdbc--send) (lambda (&rest _) 77)))
+      (clutch-db-list-columns-async conn "items" #'ignore
+                                    (lambda (msg) (setq errback-message msg)))
+      (clutch-jdbc--dispatch-async-response
+       '(:id 77 :ok nil :error "metadata failed" :diag (:op "get-columns")))
+      (accept-process-output nil 0.01)
+      (should (string-prefix-p "metadata failed" errback-message))
+      (should (equal (plist-get (clutch-db-error-details conn) :summary)
+                     "metadata failed")))))
 
 (ert-deftest clutch-db-test-jdbc-dispatch-async-response-skips-disconnected-conn ()
   "A deferred JDBC callback should not run after its connection disconnects."
@@ -5320,9 +5246,6 @@ retired after a quit came back in Auto mode."
               ((symbol-function 'clutch-db-mysql-connect)
                (lambda (params)
                  (cons 'mysql-conn params)))
-              ((symbol-function 'clutch-db-pg-connect)
-               (lambda (params)
-                 (cons 'pg-conn params)))
               ((symbol-function 'clutch-db-init-connection)
                #'ignore))
       (should (equal (clutch-db-connect 'mysql '(:database "app"))
@@ -6760,10 +6683,7 @@ out, so its tables no longer resolved unqualified after a reconnect."
                    (setq captured-args args)
                    (clutch-db-test--make-pg-client
                     :host "127.0.0.1" :port 5432
-                    :user "postgres" :database "test")))
-                ((symbol-function 'pgsql-exec)
-                 (lambda (&rest _args)
-                   (clutch-db-test--make-pg-result))))
+                    :user "postgres" :database "test"))))
         (clutch-db-pg-connect
          '(:host "127.0.0.1"
            :port 5432
@@ -9520,8 +9440,7 @@ The lines reach requests through `clutch-jdbc--agent-filter'."
   (let (deleted-proc)
     (cl-letf (((symbol-function 'process-live-p) (lambda (_p) t))
               ((symbol-function 'delete-process)  (lambda (p) (setq deleted-proc p)))
-              ((symbol-function 'process-buffer) (lambda (_p) nil))
-              ((symbol-function 'accept-process-output) (lambda (_p _s) nil)))
+              ((symbol-function 'process-buffer) (lambda (_p) nil)))
       (let ((clutch-jdbc--agent-process 'fake-proc)
             (clutch-jdbc--async-callbacks (make-hash-table :test 'eql)))
         ;; Timeout of 0.0 expires immediately.
@@ -9536,7 +9455,6 @@ The lines reach requests through `clutch-jdbc--agent-filter'."
     (cl-letf (((symbol-function 'process-live-p) (lambda (_p) t))
               ((symbol-function 'delete-process) #'ignore)
               ((symbol-function 'process-buffer) (lambda (_p) nil))
-              ((symbol-function 'accept-process-output) (lambda (_p _s) nil))
               ((symbol-function 'cancel-timer)
                (lambda (timer)
                  (push timer cancelled))))
@@ -9571,9 +9489,7 @@ The lines reach requests through `clutch-jdbc--agent-filter'."
                    (lambda (_p) (plist-get case :live)))
                   ((symbol-function 'delete-process)
                    (lambda (p) (setq deleted-proc p)))
-                  ((symbol-function 'process-buffer) (lambda (_p) nil))
-                  ((symbol-function 'accept-process-output)
-                   (lambda (_p _s) nil)))
+                  ((symbol-function 'process-buffer) (lambda (_p) nil)))
           (let ((clutch-jdbc--agent-process (plist-get case :process)))
             (condition-case err
                 (progn
@@ -9600,8 +9516,7 @@ The lines reach requests through `clutch-jdbc--agent-filter'."
             (insert "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: clutch/jdbc/Agent has been compiled by a more recent version of the Java Runtime\n"))
           (cl-letf (((symbol-function 'process-live-p) (lambda (_p) nil))
                     ((symbol-function 'delete-process) #'ignore)
-                    ((symbol-function 'process-buffer) (lambda (_p) nil))
-                    ((symbol-function 'accept-process-output) (lambda (_p _s) nil)))
+                    ((symbol-function 'process-buffer) (lambda (_p) nil)))
             (let ((clutch-jdbc--agent-process 'dead-proc)
                   (clutch-jdbc-agent-java-executable "java"))
               (condition-case err
@@ -9642,43 +9557,34 @@ The lines reach requests through `clutch-jdbc--agent-filter'."
                                      (cadr err))))))))))
 
 (ert-deftest clutch-db-test-jdbc-rpc-uses-connection-timeout-by-default ()
-  "Connection-scoped JDBC RPCs should inherit the connection RPC timeout."
+  "Queries and metadata use the connection timeout.  Ignore a late reply."
   (let* ((conn (make-clutch-jdbc-conn :process 'proc :conn-id 7
                                       :params '(:driver jdbc :rpc-timeout 0.25)))
          (clutch-jdbc--agent-process 'proc)
          (clutch-jdbc--connections-by-id (make-hash-table :test 'eql))
          (clutch-jdbc--busy-request-ids (make-hash-table :test 'eq))
          (clutch-jdbc--async-callbacks (make-hash-table :test 'eql))
-         captured-timeout)
+         (id 0) timeouts expire failure)
     (puthash 7 conn clutch-jdbc--connections-by-id)
-    (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
-              ((symbol-function 'clutch-jdbc--send) (lambda (&rest _args) 71))
+    (cl-letf (((symbol-function 'process-live-p) #'always)
+              ((symbol-function 'clutch-jdbc--send) (lambda (&rest _) (cl-incf id)))
               ((symbol-function 'clutch-jdbc--recv-response)
                (lambda (_id timeout &optional _op _conn)
-                 (setq captured-timeout timeout)
-                 '(:ok t :result (:columns nil))))
+                 (push timeout timeouts)
+                 '(:ok t :result (:columns nil :done t))))
               ((symbol-function 'run-at-time)
-               (lambda (secs _repeat _fn)
-                 (setq captured-timeout secs)
-                 'fake-timer)))
-      (dolist (call
-               (list
-                (lambda (&optional timeout)
-                  (clutch-jdbc--rpc conn "get-columns"
-                                    '((conn-id . 7) (table . "items"))
-                                    timeout))
-                (lambda (&optional timeout)
-                  (clutch-jdbc--rpc-on-conn conn "execute"
-                                            '((conn-id . 7) (sql . "SELECT 1"))
-                                            timeout))
-                (lambda (&optional timeout)
-                  (clutch-jdbc--rpc-async "get-columns"
-                                          '((conn-id . 7) (table . "items"))
-                                          #'ignore nil timeout conn))))
-        (funcall call)
-        (should (= captured-timeout 0.25))
-        (funcall call 0.1)
-        (should (= captured-timeout 0.1))))))
+               (lambda (secs _repeat fn)
+                 (push secs timeouts)
+                 (setq expire fn)
+                 (timer-create))))
+      (clutch-db-list-columns conn "items")
+      (clutch-db-query conn "SELECT name FROM items")
+      (clutch-db-list-columns-async conn "items" #'ignore
+                                    (lambda (msg) (setq failure msg)))
+      (should (equal timeouts '(0.25 0.25 0.25)))
+      (funcall expire)
+      (should (string-match-p "timeout waiting for async response" failure))
+      (should-not (clutch-jdbc--dispatch-async-response (list :id id :ok t))))))
 
 (ert-deftest clutch-db-test-jdbc-send-encodes-debug-and-boolean-values ()
   "JDBC requests should encode debug and false as JSON booleans."
@@ -10646,16 +10552,12 @@ the statement's terminator and removed, changing the value returned."
   "Both JDBC metadata paths should expose exact backend types."
   (let ((conn (make-clutch-jdbc-conn :params '(:driver oracle)))
         async-details)
-    (cl-letf (((symbol-function 'clutch-db-primary-key-columns)
-               (lambda (_conn _table &optional _schema _catalog) nil))
-              ((symbol-function 'clutch-db-foreign-keys)
-               (lambda (_conn _table &optional _schema _catalog) nil))
-              ((symbol-function 'clutch-jdbc--rpc)
+    (cl-letf (((symbol-function 'clutch-jdbc--rpc)
                (lambda (&rest _)
                  '(:columns ((:name "CONTENT" :type "BLOB"
                               :nullable t)))))
               ((symbol-function 'clutch-jdbc--rpc-async)
-               (lambda (_op _params callback &rest _)
+               (lambda (_conn _op _params callback &rest _)
                  (funcall callback
                           '(:columns ((:name "CONTENT" :type "BLOB"
                                       :nullable t))))
@@ -10832,7 +10734,6 @@ that file, or in a new, empty in-memory database, without a word."
                (lambda (p) (eq p 'fake-proc)))
               ((symbol-function 'delete-process)
                (lambda (p) (setq deleted p)))
-              ((symbol-function 'accept-process-output) (lambda (_p _s) nil))
               ((symbol-function 'clutch-jdbc--send)
                (lambda (op params) (setq sent (cons op params)) 99)))
       (let* ((clutch-jdbc--agent-process 'fake-proc)

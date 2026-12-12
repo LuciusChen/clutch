@@ -18,34 +18,35 @@
   (make-clutch-test-conn
    :params '(:host "db" :database "shop")
    :tables
-   `(("orders"
-      :columns ((:name "id" :type "int" :primary-key t)
-                (:name "customer_id" :type "int")
-                (:name "region" :type "text")
-                (:name "country" :type "text")
-                (:name "note" :type "text"))
-      :foreign-keys
-      (("customer_id" :ref-table "customers" :ref-column "id"
-        :constraint "fk_customer")
-       ("region" :ref-table "regions" :ref-column "code"
-        :constraint "fk_region")
-       ("country" :ref-table "regions" :ref-column "country"
-        :constraint "fk_region"))
-      :referencing-keys
-      ((:table "items" :column "order_id" :ref-column "id"
-        :constraint "fk_items")
-       (:table "refunds" :column "order_id" :ref-column "id"
-        :constraint "fk_refunds")))
-     ("customers"
-      :columns ((:name "id" :type "int" :primary-key t)
-                (:name "name" :type "text"))
-      :foreign-keys nil
-      :referencing-keys
-      ((:table "orders" :column "customer_id" :ref-column "id"
-        :constraint "fk_customer")))
-     ("regions"
-      :columns ((:name "code" :type "text" :primary-key t)
-                (:name "country" :type "text" :primary-key t))))))
+   (copy-tree
+    '(("orders"
+       :columns ((:name "id" :type "int" :primary-key t)
+                 (:name "customer_id" :type "int")
+                 (:name "region" :type "text")
+                 (:name "country" :type "text")
+                 (:name "note" :type "text"))
+       :foreign-keys
+       (("customer_id" :ref-table "customers" :ref-column "id"
+         :constraint "fk_customer")
+        ("region" :ref-table "regions" :ref-column "code"
+         :constraint "fk_region")
+        ("country" :ref-table "regions" :ref-column "country"
+         :constraint "fk_region"))
+       :referencing-keys
+       ((:table "items" :column "order_id" :ref-column "id"
+         :constraint "fk_items")
+        (:table "refunds" :column "order_id" :ref-column "id"
+         :constraint "fk_refunds")))
+      ("customers"
+       :columns ((:name "id" :type "int" :primary-key t)
+                 (:name "name" :type "text"))
+       :foreign-keys nil
+       :referencing-keys
+       ((:table "orders" :column "customer_id" :ref-column "id"
+         :constraint "fk_customer")))
+      ("regions"
+       :columns ((:name "code" :type "text" :primary-key t)
+                 (:name "country" :type "text" :primary-key t)))))))
 
 (defmacro clutch-test-er--with-view (conn &rest body)
   "Open the ER view of orders on CONN, run BODY in it, then kill it.
@@ -455,8 +456,6 @@ and leaves the view as it was."
   (clutch-test-er--with-view (clutch-test-er--conn)
     (clutch-test-er--answering '(("id" "note") ("id" "name")) "customers"
       (clutch-er-add-relation))
-    (setf (clutch-test-conn-tables clutch-connection)
-          (copy-tree (clutch-test-conn-tables clutch-connection)))
     (let* ((table (assoc "orders" (clutch-test-conn-tables clutch-connection)))
            (columns (plist-get (cdr table) :columns)))
       (setcdr table (plist-put (cdr table) :columns

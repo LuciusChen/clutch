@@ -9,7 +9,15 @@
 (require 'cl-lib)
 
 (defvar clutch-test-backend)
+(defvar clutch-test-host)
+(defvar clutch-test-port)
+(defvar clutch-test-user)
+(defvar clutch-test-password)
+(defvar clutch-test-database)
 (defvar clutch-test-url)
+(defvar clutch-test-display-name)
+(defvar clutch-test-props)
+(defvar clutch-test-driver-class nil)
 
 (defconst clutch-test-live-backends
   '((:id mysql
@@ -95,6 +103,31 @@ When BACKEND is nil, use `clutch-test-backend'.  When URL is nil, use
                                          (plist-get descriptor :capabilities))
                               collect (plist-get descriptor :display-name))
                      "/")))
+
+(defun clutch-test--live-connect-params ()
+  "Return connection params for `clutch-test--with-conn'."
+  (let ((params (if clutch-test-url
+                    (list :url clutch-test-url)
+                  (list :host clutch-test-host
+                        :port clutch-test-port
+                        :database clutch-test-database))))
+    (when clutch-test-user
+      (setq params (plist-put params :user clutch-test-user)))
+    (when clutch-test-password
+      (setq params (plist-put params :password clutch-test-password)))
+    (when clutch-test-display-name
+      (setq params (plist-put params :display-name clutch-test-display-name)))
+    (when clutch-test-driver-class
+      (setq params (plist-put params :driver-class clutch-test-driver-class)))
+    (when clutch-test-props
+      (setq params (plist-put params :props clutch-test-props)))
+    params))
+
+(defun clutch-test--live-column-name (name)
+  "Return NAME using the live backend's metadata identifier case."
+  (if (clutch-test-live-backend-capability-p :uppercase-identifiers)
+      (upcase name)
+    name))
 
 (provide 'clutch-test-backends)
 

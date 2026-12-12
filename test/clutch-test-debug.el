@@ -257,8 +257,6 @@ error 1045 is, and an unknown database, error 1049, had no hint."
                      (lambda (_conn _sql)
                        (signal 'clutch-db-error
                                (list "ORA-00942: table or view does not exist"))))
-                    ((symbol-function 'clutch-db-error-details)
-                     (lambda (_conn) nil))
                     ((symbol-function 'pop-to-buffer)
                      (lambda (buf &rest _args) buf)))
             (clutch-test--execute-and-present

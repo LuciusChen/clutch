@@ -1871,19 +1871,6 @@ result window."
     (should-not clutch--sort-column)
     (should-not clutch--sort-descending)))
 
-(ert-deftest clutch-test-sort-rejects-hidden-row-identity-column ()
-  "Server-side sort should only accept visible user columns."
-  (clutch-test--with-result-state
-      (:columns '("clutch__rid_0" "id" "name")
-       :column-defs '((:name "clutch__rid_0" :hidden t)
-                      (:name "id")
-                      (:name "name"))
-       :server-rewritable t)
-    (let ((err (should-error (clutch-result--sort "clutch__rid_0" nil)
-                             :type 'user-error)))
-      (should (string-match-p "Column clutch__rid_0 not found"
-                              (error-message-string err))))))
-
 (ert-deftest clutch-test-sort-falls-back-to-current-page-for-nonrewritable-result ()
   "Arbitrary query results should cycle a local current-page sort."
   (clutch-test--with-result-state

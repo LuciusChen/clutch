@@ -390,10 +390,8 @@ Return non-nil when a request was waiting for it."
           (run-at-time
            0 nil
            (lambda ()
-             (when (or (not (clutch-jdbc-conn-p conn))
-                       (eq conn
-                           (gethash (clutch-jdbc-conn-conn-id conn)
-                                    clutch-jdbc--connections-by-id)))
+             (when (eq conn (gethash (clutch-jdbc-conn-conn-id conn)
+                                     clutch-jdbc--connections-by-id))
                (condition-case err
                    (progn
                      (when (clutch-jdbc--connection-invalidated-p response)
@@ -764,26 +762,17 @@ belong to the same agent process as its registered owner."
       (signal 'clutch-db-error '("JDBC connection is no longer live")))
     owner))
 
-(defun clutch-jdbc--rpc-on-conn (conn op params &optional timeout-seconds)
-  "Run foreground OP with PARAMS on CONN, tracking its id for cancellation.
-TIMEOUT-SECONDS overrides the connection's deadline."
-  (clutch-jdbc--rpc conn op params timeout-seconds t))
+(defun clutch-jdbc--rpc-on-conn (conn op params)
+  "Run foreground OP with PARAMS on CONN, tracking its id for cancellation."
+  (clutch-jdbc--rpc conn op params nil t))
 
-(defun clutch-jdbc--rpc-async (op params callback &optional errback timeout-seconds conn)
-  "Send OP with PARAMS to the agent asynchronously.
-CALLBACK receives the result plist on success.  ERRBACK receives a
-string error message on failure.  TIMEOUT-SECONDS defaults to CONN's RPC
-timeout, or `clutch-jdbc-rpc-timeout-seconds' without CONN.  CONN tracks
-connection-scoped diagnostics when non-nil.  Return the request id."
-  (if conn
-      (setq conn (clutch-jdbc--require-current-connection conn))
-    (clutch-jdbc--ensure-agent))
-  (let* ((id (clutch-jdbc--send op params))
-         (timeout (or timeout-seconds
-                      (and conn (clutch-jdbc--conn-rpc-timeout conn))
-                      clutch-jdbc-rpc-timeout-seconds))
+(defun clutch-jdbc--rpc-async (conn op params callback &optional errback)
+  "Send OP with PARAMS on CONN and return the request id.
+CALLBACK receives the result plist on success, ERRBACK a message on failure."
+  (let* ((conn (clutch-jdbc--require-current-connection conn))
+         (id (clutch-jdbc--send op params))
          (timer (run-at-time
-                 timeout nil
+                 (clutch-jdbc--conn-rpc-timeout conn) nil
                  (lambda ()
                    (let ((entry (gethash id clutch-jdbc--async-callbacks)))
                      (when entry
@@ -1637,9 +1626,8 @@ the `messages' field do not report."
       ;; release before returning the grid without waiting on the driver.
       (when preview
         (clutch-jdbc--rpc-async
-         "close-cursor" `((cursor-id . ,cursor-id)) #'ignore
-         (lambda (err) (message "Could not close Cassandra cursor: %s" err))
-         nil conn))
+         conn "close-cursor" `((cursor-id . ,cursor-id)) #'ignore
+         (lambda (err) (message "Could not close Cassandra cursor: %s" err))))
       (make-clutch-db-result
        :connection conn
        :columns (clutch-jdbc--make-columns
@@ -2108,7 +2096,7 @@ PostgreSQL fold them to lower case.  DuckDB ignores ASCII case."
   "Resolve NAMES on SOURCE-TOKEN on CONN's metadata session and call CALLBACK."
   (when (clutch-jdbc-conn-describe-source-columns conn)
     (clutch-jdbc--rpc-async
-     "describe-source-columns"
+     conn "describe-source-columns"
      `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
        ;; USE belongs to the batch being described.  It never runs on the
        ;; metadata session, whose login database may differ from the primary's.
@@ -2117,7 +2105,7 @@ PostgreSQL fold them to lower case.  DuckDB ignores ASCII case."
                          (format "USE %s; " (clutch-db-escape-identifier conn catalog)))
                        (clutch-db--column-binding-select conn names source-token))))
      (lambda (result) (funcall callback (clutch-db--column-bindings names (plist-get result :columns))))
-     (lambda (error-message) (funcall callback nil error-message)) nil conn)))
+     (lambda (error-message) (funcall callback nil error-message)))))
 
 (defun clutch-jdbc--catalog-folds-p (conn)
   "Return non-nil when CONN's catalog is asked for folded names.
@@ -2396,7 +2384,7 @@ JDBC drivers use backslash-escaped LIKE patterns."
 (defun clutch-jdbc--table-rows-async (conn callback errback &optional schema catalog)
   "Read table rows on CONN in optional SCHEMA/CATALOG for CALLBACK or ERRBACK."
   (clutch-jdbc--rpc-async
-   "get-tables"
+   conn "get-tables"
    `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
      ,@(clutch-jdbc--metadata-scope-params conn schema catalog))
    (lambda (first)
@@ -2406,7 +2394,7 @@ JDBC drivers use backslash-escaped LIKE patterns."
         (clutch-jdbc--send-metadata conn (cons "fetch" params) outcome))
       (clutch-db--metadata-outcome
        callback (or errback (lambda (text) (message "%s" text))))))
-   errback nil conn))
+   errback))
 
 (cl-defmethod clutch-db-schema-tables-async
     ((conn clutch-jdbc-conn) schema callback &optional errback)
@@ -2688,10 +2676,9 @@ SCHEMA and CATALOG qualify the table."
 (defun clutch-jdbc--send-metadata (conn request callback)
   "Send metadata REQUEST on CONN, reporting result and error to CALLBACK."
   (clutch-jdbc--rpc-async
-   (car request) (cdr request)
+   conn (car request) (cdr request)
    (lambda (result) (funcall callback result nil))
-   (lambda (error) (funcall callback nil (list 'clutch-db-error error)))
-   nil conn))
+   (lambda (error) (funcall callback nil (list 'clutch-db-error error)))))
 
 (defun clutch-jdbc--column-details-from-results (conn results)
   "Decode CONN's JDBC column metadata RESULTS, including keys."
@@ -2730,15 +2717,13 @@ SCHEMA and CATALOG qualify the table."
                                             &optional errback schema catalog)
   "Fetch JDBC column names for TABLE on CONN asynchronously."
   (clutch-jdbc--rpc-async
-   "get-columns"
+   conn "get-columns"
    (clutch-jdbc--table-metadata-params conn table schema catalog t)
    (lambda (result)
      (when callback
        (funcall callback
                 (clutch-jdbc--metadata-names result :columns))))
-   errback
-   nil
-   conn)
+   errback)
   t)
 
 (defun clutch-jdbc--foreign-keys-from-result (result)
@@ -2763,12 +2748,12 @@ schemas reports an empty one, which is left out."
   (if (clutch-jdbc--cassandra-conn-p conn)
       (when callback (funcall callback nil))
     (clutch-jdbc--rpc-async
-     "get-foreign-keys"
+     conn "get-foreign-keys"
      (clutch-jdbc--table-metadata-params conn table schema catalog)
      (lambda (result)
        (when callback
          (funcall callback (clutch-jdbc--foreign-keys-from-result result))))
-     errback nil conn))
+     errback))
   t)
 
 (cl-defmethod clutch-db-list-columns ((conn clutch-jdbc-conn) table)
@@ -2791,8 +2776,8 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
                   (clutch-jdbc--metadata-names result (if table :columns :tables))))
         (if callback
             (clutch-jdbc--rpc-async
-             op params (lambda (result) (funcall callback (names result)))
-             errback nil conn)
+             conn op params (lambda (result) (funcall callback (names result)))
+             errback)
           (names (clutch-jdbc--rpc conn op params)))))))
 
 (cl-defmethod clutch-db-completion-prefix-fetcher ((conn clutch-jdbc-conn))
@@ -2829,7 +2814,7 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
   (when (clutch-jdbc--metadata-table-comments-supported-p conn)
     (let ((schema (clutch-jdbc--conn-schema conn)))
       (clutch-jdbc--rpc-async
-       "search-tables"
+       conn "search-tables"
        `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
          (prefix  . ,table)
          ,@(clutch-jdbc--metadata-scope-params conn))
@@ -2840,9 +2825,7 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
                      table
                      (plist-get result :tables)
                      schema))))
-       errback
-       nil
-       conn)
+       errback)
       t)))
 
 (cl-defmethod clutch-db-complete-columns ((conn clutch-jdbc-conn) table prefix)
@@ -2868,7 +2851,7 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
     (let ((op (plist-get spec :op))
           (key (plist-get spec :key)))
       (clutch-jdbc--rpc-async
-       op
+       conn op
        `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
          ,@(clutch-jdbc--metadata-scope-params conn))
        (lambda (result)
@@ -2876,9 +2859,7 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
            (funcall callback
                     (mapcar #'clutch-jdbc--normalize-object-entry
                             (plist-get result key)))))
-       errback
-       nil
-       conn)
+       errback)
       t)))
 
 (defun clutch-jdbc--entry-metadata-scope (conn entry)

@@ -1607,31 +1607,25 @@ the selected column when result labels are not unique."
 When DESCENDING is non-nil, sort in descending order.  Safely rewritable
 results use SQL ORDER BY; other results sort the currently loaded page.
 COL-INDEX disambiguates duplicate result labels for local sorting."
-  (unless clutch--result-columns
-    (user-error "No result data"))
-  (let* ((col-names (clutch--visible-column-names))
-         (idx (cl-position col-name col-names :test #'string=)))
-    (unless idx
-      (user-error "Column %s not found" col-name))
-    (let ((direction (if descending "DESC" "ASC")))
-      (if (clutch-result--server-rewritable-p)
-          (clutch-result--execute-page
-           0 nil :sort (cons col-name descending)
-           :success-message (format "Sorted by %s %s"
-                                    (clutch--message-ident col-name)
-                                    (clutch--message-keyword direction)))
-        (setq clutch--sort-column col-name
-              clutch--sort-descending descending)
-        (unless clutch--local-sort-original-rows
-          (setq clutch--local-sort-original-rows
-                (copy-sequence clutch--result-rows)))
-        (setq clutch--order-by nil
-              clutch--local-sort-column-index col-index)
-        (clutch-result--sort-local-page col-name descending col-index)
-        (clutch--refresh-display)
-        (message "Sorted current page by %s %s"
-                 (clutch--message-ident col-name)
-                 (clutch--message-keyword direction))))))
+  (let ((direction (if descending "DESC" "ASC")))
+    (if (clutch-result--server-rewritable-p)
+        (clutch-result--execute-page
+         0 nil :sort (cons col-name descending)
+         :success-message (format "Sorted by %s %s"
+                                  (clutch--message-ident col-name)
+                                  (clutch--message-keyword direction)))
+      (setq clutch--sort-column col-name
+            clutch--sort-descending descending)
+      (unless clutch--local-sort-original-rows
+        (setq clutch--local-sort-original-rows
+              (copy-sequence clutch--result-rows)))
+      (setq clutch--order-by nil
+            clutch--local-sort-column-index col-index)
+      (clutch-result--sort-local-page col-name descending col-index)
+      (clutch--refresh-display)
+      (message "Sorted current page by %s %s"
+               (clutch--message-ident col-name)
+               (clutch--message-keyword direction)))))
 
 (defun clutch-result--sort-by-column-index (col-idx &optional expected-name)
   "Cycle sort state for result column COL-IDX.

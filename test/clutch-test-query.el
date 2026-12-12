@@ -161,7 +161,9 @@
       (should (equal clutch--result-rows '(("one" 10 1) ("two" 20 2))))
       (clutch-result-count-total)
       (should (= clutch--page-total-rows 5))
-      (clutch-result--sort "score" t)
+      (should (equal (clutch--visible-column-names) '("name" "score")))
+      (clutch--goto-cell 0 1)
+      (clutch-test--type-keys "s s")
       (should (equal clutch--result-rows '(("five" 50 5) ("four" 40 4))))
       (clutch-test--with-minibuffer-answers '("score" "< 40")
         (clutch-result-apply-filter))
@@ -1167,8 +1169,7 @@ is kept, and one changed while the export ran is left as it was changed."
     (clutch-test--with-global-export-limits (* 256 1024 1024) (* 1024 1024)
       (clutch-test--with-async-statements finishes
         (let (completions)
-          (cl-letf (((symbol-function 'clutch--present-statement-outcome) #'ignore)
-                    ((symbol-function 'message) #'ignore))
+          (cl-letf (((symbol-function 'clutch--present-statement-outcome) #'ignore))
             (with-current-buffer
                 (clutch-test--start-export "SELECT id FROM t" async-conn
                                            (lambda (err) (push err completions)))
@@ -1190,9 +1191,7 @@ The first export to end used to put the lower values back under the other."
         (let (a-done b-done)
           (cl-letf (((symbol-function 'clutch-db-build-paged-sql)
                      (lambda (_conn sql page-num &rest _)
-                       (format "%s PAGE %d" sql page-num)))
-                    ((symbol-function 'clutch--present-statement-outcome) #'ignore)
-                    ((symbol-function 'message) #'ignore))
+                       (format "%s PAGE %d" sql page-num))))
             (clutch-test--start-export "SELECT a" conn-a (lambda (err) (push err a-done)))
             (clutch-test--start-export "SELECT b" conn-b (lambda (err) (push err b-done)))
             (should (equal (mapcar #'car finishes)
@@ -1219,17 +1218,15 @@ and left them raised for good once the binding ended."
     (clutch-test--with-global-export-limits 800000 4096
       (clutch-test--with-async-statements finishes
         (let (completions)
-          (cl-letf (((symbol-function 'clutch--present-statement-outcome) #'ignore)
-                    ((symbol-function 'message) #'ignore))
-            (clutch-test--start-export "SELECT id FROM t" async-conn
-                                       (lambda (err) (push err completions)))
-            (let ((gc-cons-threshold (* 5 1024 1024))
-                  (read-process-output-max 8192))
-              (funcall (cdar finishes) (make-clutch-db-result :rows '((1))) nil)
-              (ert-run-idle-timers))
-            (should (= (length completions) 1))
-            (should (= (default-toplevel-value 'gc-cons-threshold) 800000))
-            (should (= (default-toplevel-value 'read-process-output-max) 4096))))))))
+          (clutch-test--start-export "SELECT id FROM t" async-conn
+                                     (lambda (err) (push err completions)))
+          (let ((gc-cons-threshold (* 5 1024 1024))
+                (read-process-output-max 8192))
+            (funcall (cdar finishes) (make-clutch-db-result :rows '((1))) nil)
+            (ert-run-idle-timers))
+          (should (= (length completions) 1))
+          (should (= (default-toplevel-value 'gc-cons-threshold) 800000))
+          (should (= (default-toplevel-value 'read-process-output-max) 4096)))))))
 
 (ert-deftest clutch-test-export-stops-when-its-result-loses-its-connection ()
   "An export whose result lost its connection should stop without showing the page.
@@ -1323,11 +1320,10 @@ loop turns into a stack as deep as the pages are many."
             ;; would run out of depth long before the last.
             (let ((clutch-export-page-size 1)
                   (max-lisp-eval-depth 1000))
-              (cl-letf (((symbol-function 'message) #'ignore))
-                (clutch-result--write-export-file
-                 'csv (cdr (assq 'csv clutch--result-export-kinds)) path
-                 (lambda (row-count) (setq exported row-count))
-                 :coding 'utf-8 :columns '("i")))))
+              (clutch-result--write-export-file
+               'csv (cdr (assq 'csv clutch--result-export-kinds)) path
+               (lambda (row-count) (setq exported row-count))
+               :coding 'utf-8 :columns '("i"))))
           (should (eql exported 800)))
       (delete-file path)
       (clutch-db-disconnect conn))))
@@ -1591,7 +1587,8 @@ asks as a plain DELETE does."
           "INSERT INTO complex_result VALUES (1, 30), (2, 10), (3, 20), (4, 30), (5, 10), (6, 20)")
         ;; Duplicate labels keep the sort local.
         "SELECT id AS score, score AS score FROM complex_result ORDER BY id"
-      (clutch-result--sort "score" nil 1)
+      (clutch--goto-cell 0 1)
+      (clutch-test--type-keys "s")
       (clutch-result-next-page)
       (should (equal (mapcar #'car clutch--result-rows) '(5 6 4)))
       (should (= clutch--local-sort-column-index 1))
@@ -2047,26 +2044,21 @@ fails signals before any SQL is sent."
               (kill-buffer result))))))))
 
 (ert-deftest clutch-test-execution-error-renders-result-without-message ()
-  "Single-statement execution errors should not duplicate details in messages."
-  (with-temp-buffer
-    (insert "SELECT * FROM missing_users")
-    (let ((raw-message "Table 'demo.missing_users' doesn't exist")
-          err messages)
-      (condition-case caught
-          (signal 'clutch-db-error (list raw-message))
-        (clutch-db-error
-         (setq err caught)))
+  "Running bad SQL marks it as failed and shows the error only in the result."
+  (clutch-test--with-sqlite-connection conn
+    (with-temp-buffer
+      (clutch-mode)
+      (setq-local clutch-connection conn)
+      (insert "SELECT * FROM missing_users")
+      (goto-char (point-min))
       (unwind-protect
           (save-window-excursion
-            (cl-letf (((symbol-function 'message)
-                       (lambda (fmt &rest args)
-                         (push (apply #'format fmt args) messages))))
-              ;; Showing the error page selects it; stay in this buffer.
-              (save-selected-window
-                (clutch--present-statement-outcome
-                 "SELECT * FROM missing_users" 'fake-conn
-                 (list :error err :elapsed 0.012 :source-buffer (current-buffer))
-                 (cons (point-min) (point-max))))
+            (let (messages)
+              (cl-letf (((symbol-function 'message)
+                         (lambda (fmt &rest args)
+                           (push (apply #'format fmt args) messages))))
+                (save-selected-window
+                  (call-interactively (key-binding (kbd "C-c C-c")))))
               (with-current-buffer clutch--last-result-buffer
                 (should (derived-mode-p 'clutch-result-mode))
                 (should (string-match-p "missing_users" (buffer-string))))
@@ -2128,17 +2120,6 @@ fails signals before any SQL is sent."
         (kill-buffer result-buf))
       (when (buffer-live-p source)
         (kill-buffer source)))))
-
-(ert-deftest clutch-test-execute-and-mark-skips-success-overlay-on-error ()
-  "Failed execution should not mark SQL as successfully executed."
-  (with-temp-buffer
-    (insert "SELECT bad_col FROM dual")
-    (let ((marked nil))
-      (cl-letf (((symbol-function 'clutch--execute) (lambda (&rest _) nil))
-                ((symbol-function 'clutch--mark-executed-sql-region)
-                 (lambda (&rest _) (setq marked t))))
-        (clutch--execute-and-mark (buffer-string) (point-min) (point-max))
-        (should-not marked)))))
 
 (ert-deftest clutch-test-executed-sql-overlay-marks-statement-start-line ()
   "Executed SQL should use a start-line marker instead of a body highlight."
@@ -2499,7 +2480,6 @@ succeeds after its buffer moved leaves the marker of one the buffer runs."
                      (lambda (conn) (or a-alive (not (eq conn conn-a)))))
                     ((symbol-function 'clutch--show-execution-error)
                      (lambda (&rest _) (setq shown t) "failed"))
-                    ((symbol-function 'clutch--retire-query-connection) #'ignore)
                     ((symbol-function 'message)
                      (lambda (format-string &rest args)
                        (push (apply #'format format-string args) messages))))
@@ -2949,7 +2929,6 @@ Nor does it mark its statement over one the buffer now runs."
         (let ((a-alive t) rendered messages)
           (cl-letf (((symbol-function 'clutch--connection-alive-p)
                      (lambda (conn) (or a-alive (not (eq conn conn-a)))))
-                    ((symbol-function 'clutch--retire-query-connection) #'ignore)
                     ((symbol-function 'clutch-result--display-error)
                      (lambda (&rest _) (setq rendered t) nil))
                     ((symbol-function 'message)
@@ -3037,7 +3016,6 @@ the cached tables of the database left."
                  (lambda (_conn) schema))
                 ((symbol-function 'clutch-db-metadata-scope)
                  (lambda (_conn) scope))
-                ((symbol-function 'clutch--update-mode-line) #'ignore)
                 ((symbol-function 'clutch--clear-connection-metadata-caches)
                  (lambda (_conn) (cl-incf cleared)))
                 ((symbol-function 'clutch--prime-schema-cache)
@@ -3237,9 +3215,7 @@ the buffer to the closed connection."
             (cl-letf (((symbol-function 'clutch-db-build-paged-sql)
                        (lambda (&rest _) "SELECT id FROM t PAGE 1"))
                       ((symbol-function 'clutch--show-execution-error)
-                       (lambda (&rest _) (setq shown t) "failed"))
-                      ((symbol-function 'clutch--refresh-display) #'ignore)
-                      ((symbol-function 'message) #'ignore))
+                       (lambda (&rest _) (setq shown t) "failed")))
               (clutch-result--execute-page 1)
               (setf (clutch-test-conn-live async-conn) nil)
               (apply (cdar finishes) reply)
@@ -3342,7 +3318,6 @@ there, and the result keeps its rows and its unknown total."
                        (lambda (_conn _sql page-num &rest _)
                          (format "SELECT id FROM t PAGE %d" page-num)))
                       ((symbol-function 'clutch-db-interrupt-query) (lambda (_conn) t))
-                      ((symbol-function 'clutch--refresh-display) #'ignore)
                       ((symbol-function 'clutch--refresh-footer-line) #'ignore)
                       ((symbol-function 'message) #'ignore))
               (clutch-result-last-page)
@@ -3407,7 +3382,6 @@ there, and the result keeps its rows and its unknown total."
                     ((symbol-function 'clutch-db-build-paged-sql)
                      (lambda (_conn _sql page-num &rest _)
                        (format "SELECT id FROM t PAGE %d" page-num)))
-                    ((symbol-function 'clutch--refresh-display) #'ignore)
                     ((symbol-function 'clutch--refresh-footer-line) #'ignore)
                     ((symbol-function 'message) #'ignore))
             (clutch-result-last-page)
@@ -3712,9 +3686,7 @@ is controlled, so the result does not depend on the speed of the machine."
       (let ((now 1000.0)
             (redisplays 0))
         (clutch-test--with-async-statements finishes
-          (cl-letf (((symbol-function 'clutch-result--display) #'ignore)
-                    ((symbol-function 'message) #'ignore)
-                    ((symbol-function 'float-time) (lambda (&rest _) now))
+          (cl-letf (((symbol-function 'float-time) (lambda (&rest _) now))
                     ((symbol-function 'redisplay)
                      (lambda (&rest _) (cl-incf redisplays))))
             (cl-flet ((finish ()
@@ -3744,8 +3716,7 @@ text sent, onto the line above."
       (insert "UPDATE a SET n = 1; -- first\nUPDATE b SET n = 2; -- second\n")
       (setq-local clutch-connection async-conn)
       (clutch-test--with-async-statements finishes
-        (cl-letf (((symbol-function 'clutch-result--display) #'ignore)
-                  ((symbol-function 'message) #'ignore))
+        (cl-letf (((symbol-function 'message) #'ignore))
           (clutch--execute-statements
            (clutch--split-statement-specs (buffer-string) (point-min)))
           (should (equal (mapcar #'car finishes) '("UPDATE a SET n = 1")))
@@ -3815,8 +3786,7 @@ A statement deleted while it runs leaves no marker behind."
         (insert "UPDATE a SET n = 1;\nUPDATE b SET n = 2;\n")
         (setq-local clutch-connection async-conn)
         (clutch-test--with-async-statements finishes
-          (cl-letf (((symbol-function 'clutch-result--display) #'ignore)
-                    ((symbol-function 'message) #'ignore))
+          (cl-letf (((symbol-function 'message) #'ignore))
             (clutch--execute-statements
              (clutch--split-statement-specs (buffer-string) (point-min)))
             (goto-char (point-min))
@@ -3865,8 +3835,7 @@ region, as from the REPL, does not flash, and
                        (push (cons 'pulse (buffer-substring-no-properties beg end))
                              events)))
                     ((symbol-function 'redisplay)
-                     (lambda (&rest _) (push 'redisplay events)))
-                    ((symbol-function 'clutch-result--display) #'ignore))
+                     (lambda (&rest _) (push 'redisplay events))))
             (let ((point (point)))
               (call-interactively #'clutch-execute-dwim)
               (should (= (point) point))
@@ -4030,8 +3999,7 @@ Otherwise the connection stays reserved and the mode line keeps counting."
       (clutch-test--with-async-statements finishes
         (let ((execute (symbol-function 'clutch--execute-statement))
               (calls 0))
-          (cl-letf (((symbol-function 'message) #'ignore)
-                    ((symbol-function 'clutch--execute-statement)
+          (cl-letf (((symbol-function 'clutch--execute-statement)
                      (lambda (&rest args)
                        (if (= (cl-incf calls) 2)
                            (signal 'quit nil)
@@ -4165,8 +4133,7 @@ Otherwise the connection stays reserved and the mode line keeps counting."
 (ert-deftest clutch-test-execute-uses-backend-result-query-p ()
   "Execute should let the backend classify non-SQL result-set queries."
   (let (captured outcome)
-    (cl-letf (((symbol-function 'clutch--confirm-query-execution) #'ignore)
-              ((symbol-function 'clutch-db-result-query-p)
+    (cl-letf (((symbol-function 'clutch-db-result-query-p)
                (lambda (conn sql)
                  (setq captured (list conn sql))
                  t))
