@@ -93,7 +93,7 @@ Run `M-x clutch-export-query` (or `C-c ? e`) to export one read-only `SELECT` (i
 | `C-c '` | Edit / re-edit cell at point |
 | `i` | Stage a new row (insert form) |
 | `I` | Clone current row into a prefilled insert form (omitting PK values) |
-| `d` | Stage current row or region for deletion |
+| `d` | Stage the current row or selected rows for deletion. Pending inserts are skipped. Use `C-c C-k` to discard one. |
 | `C-c C-c` | Submit all staged changes (`INSERT` → `UPDATE` → `DELETE`) |
 | `C-c C-m` | Commit server transaction |
 | `C-c C-u` | Roll back server transaction |

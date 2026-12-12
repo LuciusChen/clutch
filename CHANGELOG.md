@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.5 - 2026-12-12
+
+### Changed
+
+- Wide result grids and cells containing long text redraw faster.
+
+### Fixed
+
+- Staging a deletion skips pending inserts. If you edit a row and then mark it for deletion, preview and submit use only the DELETE with the original key.
+- Clutch respects dialect-specific comments and quoted strings when checking destructive statements, tracking transactions and rewriting queries for pagination.
+- Inline comments in FROM clauses and escaped quotes in table names no longer prevent Clutch from identifying the source table.
+
 ## 0.8.4 - 2026-12-04
 
 ### Fixed
