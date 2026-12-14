@@ -547,13 +547,14 @@ SELECTION-ONLY suppresses object actions when selecting on another connection."
      (t nil))))
 
 (defun clutch--object-lookup (conn name table-like-only)
-  "Return :matches for NAME on CONN and :entries when a full list was read.
-On name-search backends a prefix search supplies the matches without
-listing the schema.  TABLE-LIKE-ONLY omits warmed object categories."
+  "Return exact :matches for NAME on CONN and the list used to find them.
+Keep :table-hits for a prefix search, even when empty, or :entries for
+a full listing.  TABLE-LIKE-ONLY omits warmed object categories."
   (let* ((search (clutch-db-object-name-search-p conn))
+         (tables (and search (clutch-db-search-table-entries conn name)))
          (entries (if search
                       (clutch--merge-object-entries
-                       (clutch-db-search-table-entries conn name)
+                       tables
                        (unless table-like-only (clutch--warmed-object-entries conn)))
                     (clutch--object-entries conn table-like-only)))
          (key (downcase name))
@@ -562,7 +563,7 @@ listing the schema.  TABLE-LIKE-ONLY omits warmed object categories."
                      (and (or (not table-like-only) (clutch--table-like-entry-p entry))
                           (string= key (downcase (or (plist-get entry :name) "")))))
                    entries)))
-    (if search (list :matches matches)
+    (if search (list :matches matches :table-hits tables)
       (list :matches matches :entries entries))))
 
 (defun clutch--object-name-at-point ()
@@ -635,11 +636,13 @@ PROMPT and ALLOWED-TYPES customize the reader."
           (list 'read local-entries symbol)
         '(search)))))
 
-(defun clutch--on-demand-object-search (conn sym table-like-only allowed-types entries)
-  "Search CONN for SYM beyond ENTRIES.
-Respect TABLE-LIKE-ONLY and ALLOWED-TYPES.  Reuse the picker's tables
-when fetching the remaining categories."
-  (let* ((table-hits (clutch-db-search-table-entries conn sym))
+(defun clutch--on-demand-object-search
+    (conn sym table-like-only allowed-types entries lookup)
+  "Search CONN for SYM beyond ENTRIES, reusing any prefix search in LOOKUP.
+Respect TABLE-LIKE-ONLY and ALLOWED-TYPES."
+  (let* ((table-hits (if (plist-member lookup :table-hits)
+                         (plist-get lookup :table-hits)
+                       (clutch-db-search-table-entries conn sym)))
          (extra (unless (or table-like-only (clutch--object-cache-complete-p conn))
                   (clutch--store-object-cache
                    conn (apply #'clutch--merge-object-entries
@@ -704,7 +707,7 @@ With PICK-TABLE-AT-POINT, preselect an exact table-like match in the picker."
                  (clutch--object-resolution-plan
                   name entries
                   (clutch--on-demand-object-search
-                   clutch-connection name table-like-only allowed-types entries))))
+                   clutch-connection name table-like-only allowed-types entries lookup))))
          (pcase plan
            (`(return ,entry) entry)
            (`(read ,candidates ,initial)

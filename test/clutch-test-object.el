@@ -1050,11 +1050,12 @@ The exact-name match only needs entries under the name's prefix."
                                     (:name "OTHER_PROC" :type "PROCEDURE")))
                      ('triggers '((:name "ORDER_TRIGGER" :type "TRIGGER")))))))
         (should (equal (plist-get (clutch--on-demand-object-search
-                                   'fake-conn "ORDER" t '("TABLE") nil)
+                                   'fake-conn "ORDER" t '("TABLE") nil nil)
                                   :hits)
                        remote))
         (should-not categories)
-        (let ((result (clutch--on-demand-object-search 'fake-conn "ORDER" nil types nil)))
+        (let ((result (clutch--on-demand-object-search
+                       'fake-conn "ORDER" nil types nil nil)))
           (should (equal (plist-get result :hits)
                          '((:name "ORDERS" :type "TABLE")
                            (:name "ORDER_PROC" :type "PROCEDURE"))))
@@ -1071,7 +1072,7 @@ The exact-name match only needs entries under the name's prefix."
       (cl-letf (((symbol-function 'clutch-db-list-objects)
                  (lambda (_conn category) (and (eq category 'functions) overloads))))
         (should (equal (plist-get (clutch--on-demand-object-search
-                                   'fake-conn "area" nil nil nil)
+                                   'fake-conn "area" nil nil nil nil)
                                   :hits)
                        overloads))))))
 
@@ -1091,24 +1092,31 @@ The exact-name match only needs entries under the name's prefix."
             (should (equal (clutch--resolve-object-entry "Table: " '("TABLE")) entry))))))))
 
 (ert-deftest clutch-test-resolve-object-entry-effect-boundaries ()
-  "Describe and jump list tables once.  Jump only needs browseable objects."
+  "Describe and jump list tables and search a prefix at most once."
   (clutch-test-object--with-warmup-state
-    (pcase-dolist (`(,name ,key) '(("ord" "C-c C-d") ("customer_id" "C-c C-d")
-                                  ("customer_id" "C-c C-j")))
-      (ert-info ((format "%s on %s" key name))
+    (pcase-dolist (`(,backend ,name ,key)
+                   '((pg "ord" "C-c C-d")
+                     (pg "customer_id" "C-c C-d")
+                     (pg "customer_id" "C-c C-j")
+                     (oracle "customer_id" "C-c C-d")))
+      (ert-info ((format "%s on %s (%s)" key name backend))
         (with-temp-buffer
           (clutch-mode)
           (insert "SELECT customer_id FROM " (if (equal name "ord") name "order_summary"))
           (search-backward name)
           (setq-local clutch-connection
-                      (make-clutch-test-conn :backend 'pg :table "order_summary"
+                      (make-clutch-test-conn :backend backend :table "order_summary"
                                              :columns '((:name "customer_id" :type "int"))))
-          (let ((listings 0) categories
+          (let ((listings 0) searches categories
                 (completing-read-function
                  (lambda (_prompt candidates _pred _require initial &rest _)
                    (should (equal initial (and (equal name "ord") "ord")))
                    (car (all-completions "order_summary" candidates)))))
-            (cl-letf (((symbol-function 'clutch-db-browseable-object-entries)
+            (cl-letf (((symbol-function 'clutch-db-object-name-search-p)
+                       (lambda (_conn) (eq backend 'oracle)))
+                      ((symbol-function 'clutch-db-search-table-entries)
+                       (lambda (_conn prefix) (push prefix searches) nil))
+                      ((symbol-function 'clutch-db-browseable-object-entries)
                        (lambda (_conn)
                          (cl-incf listings)
                          '((:name "order_summary" :type "VIEW")
@@ -1125,6 +1133,8 @@ The exact-name match only needs entries under the name's prefix."
                       (should (string-search "order_summary (VIEW)" (buffer-string))))
                     (kill-buffer view))))
               (clutch--cancel-object-warmup clutch-connection)
+              (when (eq backend 'oracle)
+                (should (equal searches (list name))))
               (should (= listings 1)))))))))
 
 (ert-deftest clutch-test-resolve-object-entry-search-errors-surface ()
