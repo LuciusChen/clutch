@@ -91,55 +91,12 @@
 
 ;;;; Object — browse and actions
 
-(defun clutch-test-object--render-action-menu (entry &optional conn supported-actions)
-  "Return rendered object action menu text for ENTRY.
-CONN is bound as the current connection.  SUPPORTED-ACTIONS, when non-nil,
-controls backend-specific object action availability."
+(defun clutch-test-object--render-action-menu (entry conn)
+  "Return the Transient menu for ENTRY on CONN."
   (with-temp-buffer
     (setq-local clutch-connection conn)
-    (cl-letf (((symbol-function 'clutch-db-object-action-supported-p)
-               (lambda (_conn _entry action-id)
-                 (memq action-id supported-actions))))
-      (let ((clutch--object-action-entry entry))
-        (clutch-test--transient-menu-text 'clutch-object-actions-menu)))))
-
-(defun clutch-test-object--capture-collection-action
-    (command action-id payload &optional conn backend)
-  "Run collection COMMAND and return captured object text display arguments.
-ACTION-ID controls capability support.  PAYLOAD is the raw metadata text the
-backend action returns.  CONN and BACKEND default to a MongoDB-flavored native
-document connection."
-  (let ((conn (or conn 'mongo-conn))
-        (backend (or backend 'mongodb))
-        captured)
-    (with-temp-buffer
-      (setq-local clutch-connection conn
-                  clutch--connection-params nil
-                  clutch--conn-sql-product nil)
-      (clutch-test--with-connection-data-model (conn backend 'document)
-        (cl-letf (((symbol-function 'clutch-db-object-action-supported-p)
-                   (lambda (actual-conn entry candidate)
-                     (should (eq actual-conn conn))
-                     (should (equal (plist-get entry :name) "users"))
-                     (eq candidate action-id)))
-                  ((symbol-function 'clutch-db-object-action-metadata)
-                   (lambda (actual-conn entry candidate)
-                     (should (eq actual-conn conn))
-                     (should (equal (plist-get entry :name) "users"))
-                     (should (eq candidate action-id))
-                     payload))
-                  ((symbol-function 'clutch--show-object-text-buffer)
-                   (lambda (actual-conn entry text
-                                        &optional params product title-suffix)
-                     (setq captured
-                           (list actual-conn entry text
-                                 params product title-suffix))))
-                  ((symbol-function 'clutch--clear-connection-problem-capture)
-                   #'ignore)
-                  ((symbol-function 'clutch--remember-current-object)
-                   #'ignore))
-          (funcall command '(:name "users" :type "COLLECTION")))))
-    captured))
+    (let ((clutch--object-action-entry entry))
+      (clutch-test--transient-menu-text 'clutch-object-actions-menu))))
 
 (ert-deftest clutch-test-object-browse-contract ()
   "Object browse should validate entries and insert SELECT in the console."
@@ -277,7 +234,7 @@ The exact-name match only needs entries under the name's prefix."
                   '((:name "ORDERS" :type "TABLE" :schema "APP" :source-schema "APP")
                     (:name "ORDERS" :type "TABLE" :schema "APP" :source-schema "APP")
                     (:name "ORDERS_LOG" :type "TABLE" :schema "APP" :source-schema "APP")))))
-       (should (equal (clutch--object-matches-by-name 'fake-conn "orders" t)
+       (should (equal (plist-get (clutch--object-lookup 'fake-conn "orders" t) :matches)
                       '((:name "ORDERS" :type "TABLE" :schema "APP" :source-schema "APP"))))
        (should-not browsed)))))
 
@@ -293,57 +250,41 @@ The exact-name match only needs entries under the name's prefix."
                 (lambda (_conn)
                   '((:name "ORDERS" :type "TABLE" :schema "APP" :source-schema "APP")
                     (:name "USERS" :type "TABLE" :schema "APP" :source-schema "APP")))))
-       (should (equal (clutch--object-matches-by-name 'fake-conn "orders" t)
+       (should (equal (plist-get (clutch--object-lookup 'fake-conn "orders" t) :matches)
                       '((:name "ORDERS" :type "TABLE" :schema "APP" :source-schema "APP"))))
        (should-not searched)))))
 
-(ert-deftest clutch-test-object-jump-target-resolves-index-table ()
-  "Jump target should follow index target-table metadata."
-  (let (described)
+(ert-deftest clutch-test-object-jump-target-follows-backend-metadata ()
+  "Follow an index or a synonym whose backend specifies its target schema."
+  (clutch-test--with-isolated-metadata-caches
     (with-temp-buffer
-      (setq-local clutch-connection 'fake-conn)
-      (cl-letf (((symbol-function 'clutch--object-matches-by-name)
-                 (lambda (_conn name &optional table-like-only)
-                   (should table-like-only)
-                   (should (equal name "ORDERS"))
-                   '((:name "ORDERS" :type "TABLE" :schema "APP" :source-schema "APP"))))
-                ((symbol-function 'clutch-object-describe)
-                 (lambda (entry) (setq described entry))))
-        (clutch-object-jump-target
-         '(:name "ORDER_IDX" :type "INDEX"
-           :schema "APP" :source-schema "APP"
-           :target-table "ORDERS"))
-        (should (equal described
-                       '(:name "ORDERS" :type "TABLE"
-                         :schema "APP" :source-schema "APP")))))))
-
-(ert-deftest clutch-test-object-jump-target-prefers-synonym-target-schema ()
-  "Jump target should prefer synonym matches in the declared target schema."
-  (let (described)
-    (with-temp-buffer
-      (setq-local clutch-connection 'fake-conn)
-      (cl-letf (((symbol-function 'clutch--object-matches-by-name)
-                 (lambda (_conn name &optional _table-like-only)
-                   (should (equal name "ORDERS"))
-                   '((:name "ORDERS" :type "TABLE"
-                      :schema "ARCHIVE" :source-schema "ARCHIVE")
-                     (:name "ORDERS" :type "TABLE"
-                      :schema "APP" :source-schema "APP"))))
-                ((symbol-function 'clutch-object-describe)
-                 (lambda (entry) (setq described entry))))
-        (clutch-object-jump-target
-         '(:name "ORDERS_SYM" :type "SYNONYM"
-           :target-name "ORDERS" :target-schema "APP"))
-        (should (equal described
-                       '(:name "ORDERS" :type "TABLE"
-                         :schema "APP" :source-schema "APP")))))))
+      (setq-local clutch-connection
+                  (make-clutch-test-conn
+                   :tables '(((nil "APP" "USERS") :columns ((:name "id")))
+                             ((nil "APP" "ORDERS") :columns ((:name "order_id"))))))
+      (clutch--store-object-cache clutch-connection nil)
+      (cl-letf (((symbol-function 'clutch-db-list-table-entries)
+                 (lambda (_conn)
+                   '((:name "USERS" :type "TABLE" :schema "APP" :comment nil)
+                     (:name "ORDERS" :type "TABLE" :schema "ARCHIVE")
+                     (:name "ORDERS" :type "TABLE" :schema "APP" :comment nil)))))
+        (pcase-dolist (`(,entry ,title)
+                       '(((:name "USER_IDX" :type "INDEX" :target-table "USERS") "APP.USERS")
+                         ((:name "ORDERS_SYM" :type "SYNONYM" :target-name "ORDERS"
+                           :target-schema "APP") "APP.ORDERS")))
+          (clutch-test--with-pop-to-buffer-capture view
+            (clutch-object-jump-target entry)
+            (with-current-buffer view
+              (should (string-prefix-p title (buffer-string))))))))))
 
 (ert-deftest clutch-test-object-jump-target-errors-on-unsupported-type ()
-  "Forward jump should reject object types without target semantics."
-  (should-error
-   (clutch-object-jump-target '(:name "ORDER_SEQ" :type "SEQUENCE"))
-   :type 'user-error
-   :exclude-subtypes nil))
+  "Direct jumps should report an absent target without looking up a table."
+  (let ((clutch-connection (make-clutch-jdbc-conn :params '(:driver oracle))))
+    (dolist (entry (list '(:name "ORDER_SEQ" :type "SEQUENCE")
+                         (clutch-jdbc--table-entry-from-row
+                          '("ORDERS" "SYNONYM" "DATA_OWNER" "APP"))))
+      (let ((err (should-error (clutch-object-jump-target entry) :type 'user-error)))
+        (should (string-prefix-p "No target object" (error-message-string err)))))))
 
 (ert-deftest clutch-test-act-dwim-opens-transient-contract ()
   "Act-dwim should resolve or accept entries and open the shared action UI."
@@ -371,27 +312,6 @@ The exact-name match only needs entries under the name's prefix."
                              (or (plist-get case :entry)
                                  (plist-get case :resolved)))))))))))
 
-(ert-deftest clutch-test-object-action-inapt-flags-reflect-target-type ()
-  "Object action transient flags should reflect the current target type."
-  (with-temp-buffer
-    (setq-local clutch-connection 'document-conn)
-    (cl-letf (((symbol-function 'clutch-db-object-action-supported-p)
-               (lambda (_conn entry action-id)
-                 (and (equal (plist-get entry :type) "COLLECTION")
-                      (eq action-id 'show-stats)))))
-      (let ((clutch--object-action-entry '(:name "ORDERS" :type "TABLE")))
-        (should-not (clutch--object-act-jump-target-p))
-        (should-not (clutch--object-act-document-actions-p))
-        (should-not (clutch--object-act-backend-action-p 'show-stats)))
-      (let ((clutch--object-action-entry '(:name "ORDER_IDX" :type "INDEX")))
-        (should (clutch--object-act-jump-target-p))
-        (should-not (clutch--object-act-document-actions-p))
-        (should-not (clutch--object-act-backend-action-p 'show-stats)))
-      (let ((clutch--object-action-entry '(:name "users" :type "COLLECTION")))
-        (should-not (clutch--object-act-jump-target-p))
-        (should (clutch--object-act-document-actions-p))
-        (should (clutch--object-act-backend-action-p 'show-stats))))))
-
 (ert-deftest clutch-test-object-key-is-browseable-but-not-document-action-target ()
   "Redis KEY objects should browse without becoming document collections."
   (let ((entry '(:name "session:1" :type "KEY")))
@@ -400,71 +320,59 @@ The exact-name match only needs entries under the name's prefix."
 
 (ert-deftest clutch-test-object-action-menu-hides-inapplicable-groups ()
   "Object action menu should hide groups that do not apply to the target."
-  (let ((table-menu
-         (clutch-test-object--render-action-menu
-          '(:name "ORDERS" :type "TABLE")))
-        (collection-menu
-         (clutch-test-object--render-action-menu
-          '(:name "users" :type "COLLECTION")
-          'document-conn
-          '(show-stats)))
-        (index-menu
-         (clutch-test-object--render-action-menu
-          '(:name "idx_users" :type "INDEX" :target-table "users"))))
+  (require 'clutch-mongodb)
+  (let* ((oracle (make-clutch-jdbc-conn :params '(:driver oracle)))
+         (table-menu (clutch-test-object--render-action-menu
+                      '(:name "ORDERS" :type "TABLE") oracle))
+         (collection-menu (clutch-test-object--render-action-menu
+                           '(:name "users" :type "COLLECTION")
+                           (make-clutch-mongodb-conn :database "shop")))
+         (synonym-menu (clutch-test-object--render-action-menu
+                        (clutch-jdbc--table-entry-from-row
+                         '("ORDERS" "SYNONYM" "DATA_OWNER" "APP")) oracle))
+         (index-menu (clutch-test-object--render-action-menu
+                      '(:name "idx_users" :type "INDEX" :target-table "users") oracle)))
     (should-not (string-match-p "Document" table-menu))
     (should-not (string-match-p "Navigate" table-menu))
     (should (string-match-p "Document" collection-menu))
     (should (string-match-p "Show stats" collection-menu))
     (should-not (string-match-p "Navigate" collection-menu))
-    (should (string-match-p "Navigate" index-menu))
+    (should-not (string-match-p "Jump target" synonym-menu))
+    (should (string-match-p "Jump target" index-menu))
     (should-not (string-match-p "Document" index-menu))))
 
 (ert-deftest clutch-test-object-collection-actions-display-metadata ()
-  "Collection metadata actions should display backend-provided JSON payloads."
-  (dolist (case
-           (list
-            (list :label "index insight"
-                  :command #'clutch-object-show-index-insight
-                  :action-id 'index-insight
-                  :payload "{\"indexes\":[{\"name\":\"_id_\"}]}"
-                  :expected-text
-                  "{\n  \"indexes\": [\n    {\n      \"name\": \"_id_\"\n    }\n  ]\n}"
-                  :title-suffix "index insight")
-            (list :label "explain"
-                  :command #'clutch-object-explain-sample-query
-                  :action-id 'explain-sample
-                  :payload "{\"summary\":{\"collectionScan\":true}}"
-                  :expected-text
-                  "{\n  \"summary\": {\n    \"collectionScan\": true\n  }\n}"
-                  :title-suffix "explain")
-            (list :label "validation"
-                  :command #'clutch-object-show-validation
-                  :action-id 'show-validation
-                  :payload "{\"configured\":true}"
-                  :expected-text "{\n  \"configured\": true\n}"
-                  :title-suffix "validation")
-            (list :label "stats"
-                  :command #'clutch-object-show-stats
-                  :action-id 'show-stats
-                  :payload "{\"count\":3,\"storageSize\":20480}"
-                  :conn 'document-conn
-                  :backend 'couchdb
-                  :expected-text
-                  "{\n  \"count\": 3,\n  \"storageSize\": 20480\n}"
-                  :title-suffix "stats")))
-    (ert-info ((plist-get case :label))
-      (should
-       (equal
-        (clutch-test-object--capture-collection-action
-         (plist-get case :command)
-         (plist-get case :action-id)
-         (plist-get case :payload)
-         (plist-get case :conn)
-         (plist-get case :backend))
-        (list (or (plist-get case :conn) 'mongo-conn)
-              '(:name "users" :type "COLLECTION")
-              (plist-get case :expected-text)
-              nil nil (plist-get case :title-suffix)))))))
+  "Open each MongoDB collection action from Describe and read its JSON."
+  (require 'mongodb)
+  (require 'clutch-mongodb)
+  (let ((conn (make-clutch-mongodb-conn :database "shop" :client (make-mongodb-conn)))
+        (entry '(:name "users" :schema "shop" :type "COLLECTION"))
+        (clutch--object-action-entry nil))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'clutch-db-collection-profile)
+                 (lambda (_conn _name) "{\"collection\":\"users\"}")))
+        (clutch--render-object-describe conn entry))
+      (pcase-dolist
+          (`(,key ,action ,suffix ,json)
+           '(("i" index-insight "index insight" "{\"indexes\":[{\"name\":\"_id_\"}]}")
+             ("e" explain-sample "explain" "{\"summary\":{\"collectionScan\":true}}")
+             ("v" show-validation "validation" "{\"configured\":true}")
+             ("t" show-stats "stats" "{\"count\":3,\"storageSize\":20480}")))
+        (ert-info ((symbol-name action))
+          (cl-letf (((symbol-function 'clutch-db-object-action-metadata)
+                     (lambda (db collection id)
+                       (should (eq db conn))
+                       (should (equal collection entry))
+                       (should (eq id action))
+                       json)))
+            (clutch-test--with-pop-to-buffer-capture view
+              (clutch-test--type-keys (concat "C-c C-o " key))
+              (with-current-buffer view
+                (should (eq clutch-connection conn))
+                (should (string-match-p (concat "users " suffix) (buffer-name)))
+                (should (string-prefix-p "{\n  " (buffer-string)))
+                (should (equal (json-parse-buffer :object-type 'alist)
+                               (json-parse-string json :object-type 'alist)))))))))))
 
 (ert-deftest clutch-test-copy-object-fqname-copies-qualified-name ()
   "Copy-fqname must place the qualified name on the kill ring."
@@ -710,8 +618,6 @@ The exact-name match only needs entries under the name's prefix."
                  (cl-incf list-columns-calls)
                  '("id" "name")))
               ((symbol-function 'clutch--ensure-table-comment)
-               (lambda (&rest _args) nil))
-              ((symbol-function 'clutch--object-related-entries)
                (lambda (&rest _args) nil)))
       (should-error
        (clutch--object-describe-text 'fake-conn '(:name "USERS" :type "TABLE"))
@@ -786,93 +692,39 @@ The exact-name match only needs entries under the name's prefix."
     (should-not (clutch--metadata-status conn "USERS" :column-details-status))
     (should (eq (gethash "USERS" schema 'missing) nil))))
 
-(ert-deftest clutch-test-object-describe-collection-shows-fields-and-indexes ()
-  "Collection describe should expose sampled fields and MongoDB indexes."
-  (cl-letf (((symbol-function 'clutch--ensure-column-details)
-             (lambda (_conn collection &optional strict)
-               (should (equal collection "orders"))
-               (should strict)
-               '((:name "_id" :type "BSON" :type-category json :nullable t)
-                 (:name "status" :type "BSON" :type-category json :nullable t))))
-            ((symbol-function 'clutch-db-list-columns)
-             (lambda (&rest _args)
-               (ert-fail "Column fallback should not run when details exist")))
-            ((symbol-function 'clutch--object-related-entries)
-             (lambda (_conn entry type &optional refresh)
-               (should (equal entry '(:name "orders" :type "COLLECTION")))
-               (should (equal type "INDEX"))
-               (should refresh)
-               '((:name "_id_" :type "INDEX" :target-table "orders")
-                 (:name "status_idx" :type "INDEX"
-                  :target-table "orders" :unique t)))))
-    (let ((text (clutch--object-describe-text
-                 'fake-conn '(:name "orders" :type "COLLECTION"))))
-      (should (string-match-p "orders (COLLECTION)" text))
-      (should (string-match-p "Fields (2)" text))
-      (should (string-match-p "_id[[:space:]]+BSON" text))
-      (should (string-match-p "status[[:space:]]+BSON" text))
-      (should (string-match-p "Indexes (2)" text))
-      (should (string-match-p "_id_" text))
-      (should (string-match-p "status_idx[[:space:]]+UNIQUE" text)))))
-
 (ert-deftest clutch-test-object-describe-mongodb-collection-renders-json ()
-  "Native MongoDB collection describe should display formatted JSON metadata."
-  (cl-letf (((symbol-function 'clutch-db-backend-key)
-             (lambda (_conn) 'mongodb))
-            ((symbol-function 'clutch-backend-data-model)
-             (lambda (_backend) 'document))
-            ((symbol-function 'clutch-db-collection-profile)
-             (lambda (_conn collection)
-               (should (equal collection "orders"))
-               (concat
-                "{\"collection\":\"orders\",\"database\":\"app\","
-                "\"fields\":[{\"path\":\"_id\",\"typeCategory\":\"json\"},"
-                "{\"path\":\"status\",\"comment\":\"present in 2/3 sampled documents\"}],"
-                "\"indexes\":[{\"name\":\"_id_\",\"unique\":true},"
-                "{\"name\":\"status_idx\",\"unique\":false}]}"))))
-    (let ((text (clutch--object-describe-text
-                 'mongo-conn
-                 '(:name "orders" :type "COLLECTION" :schema "app"))))
-      (should (string-prefix-p "{\n" text))
-      (should (string-match-p "\"collection\": \"orders\"" text))
-      (should (string-match-p "\"database\": \"app\"" text))
-      (should (string-match-p "\"fields\": \\[" text))
-      (should (string-match-p "\"typeCategory\": \"json\"" text))
-      (should (string-match-p "present in 2/3 sampled documents" text))
-      (should (string-match-p "\"indexes\": \\[" text))
-      (should (string-match-p "\"unique\": true" text))
-      (should (string-match-p "\"unique\": false" text))
-      (should-not (string-match-p "^Fields" text)))))
-
-(ert-deftest clutch-test-object-describe-mongodb-buffer-uses-json-mode ()
-  "Native MongoDB describe buffers should use JSON display mode."
-  (let (selected-mode fontified)
+  "Show the collection profile as formatted JSON and report lookup errors."
+  (require 'mongodb)
+  (require 'clutch-mongodb)
+  (let ((conn (make-clutch-mongodb-conn :database "app" :client (make-mongodb-conn)))
+        (entry '(:name "orders" :type "COLLECTION" :schema "app"))
+        (profile (concat
+                  "{\"collection\":\"orders\",\"database\":\"app\","
+                  "\"fields\":[{\"path\":\"_id\",\"typeCategory\":\"json\"},"
+                  "{\"path\":\"status\",\"comment\":\"present in 2/3 sampled documents\"}],"
+                  "\"indexes\":[{\"name\":\"_id_\",\"unique\":true},"
+                  "{\"name\":\"status_idx\",\"unique\":false}]}"))
+        selected-mode fontified)
     (with-temp-buffer
-      (cl-letf (((symbol-function 'clutch-db-backend-key)
-                 (lambda (_conn) 'mongodb))
-                ((symbol-function 'clutch-backend-data-model)
-                 (lambda (_backend) 'document))
+      (cl-letf (((symbol-function 'clutch-db-collection-profile)
+                 (lambda (_conn collection)
+                   (should (equal collection "orders"))
+                   profile))
                 ((symbol-function 'json-ts-mode)
                  (lambda () (ert-fail "json-ts-mode should not run without a JSON grammar")))
                 ((symbol-function 'treesit-language-available-p)
                  (lambda (_language &optional _quiet) nil))
                 ((symbol-function 'json-mode)
                  (lambda () (setq selected-mode 'json-mode)))
-                ((symbol-function 'clutch--bind-connection-context)
-                 #'ignore)
-                ((symbol-function 'clutch--icon-with-face)
-                 (lambda (&rest _args) ""))
-                ((symbol-function 'clutch--object-describe-text)
-                 (lambda (_conn _entry &optional _params)
-                   "{\n  \"name\": \"users\"\n}"))
                 ((symbol-function 'clutch--fontify-object-describe)
                  (lambda () (ert-fail
                              "MongoDB JSON describe should not use table fontification")))
                 ((symbol-function 'font-lock-ensure)
                  (lambda () (setq fontified t))))
-        (clutch--render-object-describe
-         (make-clutch-test-conn :backend 'mongodb)
-         '(:name "users" :type "COLLECTION"))
+        (clutch--render-object-describe conn entry)
+        (should (string-prefix-p "{\n  " (buffer-string)))
+        (should (equal (json-parse-buffer :object-type 'alist)
+                       (json-parse-string profile :object-type 'alist)))
         (should (eq selected-mode 'json-mode))
         (should fontified)
         (should buffer-read-only)
@@ -884,7 +736,11 @@ The exact-name match only needs entries under the name's prefix."
         (should (eq (lookup-key (current-local-map) (kbd "C-c C-d"))
                     #'clutch-describe-dwim))
         (should (eq (lookup-key (current-local-map) (kbd "C-c C-o"))
-                    #'clutch-act-dwim))))))
+                    #'clutch-act-dwim))))
+    (cl-letf (((symbol-function 'clutch-db-collection-profile)
+               (lambda (_conn _collection)
+                 (signal 'clutch-db-error '("Index lookup failed")))))
+      (should-error (clutch--object-describe-text conn entry) :type 'clutch-db-error))))
 
 (ert-deftest clutch-test-object-describe-failure-records-problem-and-debug-trace ()
   "Describe failures should record source-buffer problems and optional debug trace."
@@ -926,20 +782,6 @@ The exact-name match only needs entries under the name's prefix."
                   (should (string-match-p "Operation: describe" text))
                   (should (string-match-p "Phase: error" text))
                   (should (string-match-p "USERS" text)))))))))))
-
-(ert-deftest clutch-test-object-describe-propagates-related-object-errors ()
-  "Describe rendering should not silently swallow related-object lookup failures.
-A collection describe lists its indexes afresh; a table describe reads the
-warmed categories and performs no lookup."
-  (clutch-test-object--with-warmup-state
-   (cl-letf (((symbol-function 'clutch--ensure-column-details) (lambda (&rest _) nil))
-             ((symbol-function 'clutch-db-list-columns) (lambda (&rest _) '("id")))
-             ((symbol-function 'clutch-db-list-objects)
-              (lambda (_conn _category)
-                (signal 'clutch-db-error '("related boom")))))
-     (should-error
-      (clutch--object-describe-text 'fake-conn '(:name "USERS" :type "COLLECTION"))
-      :type 'clutch-db-error))))
 
 ;;;; Object — jump, resolve, and warmup
 
@@ -1027,8 +869,8 @@ warmed categories and performs no lookup."
   (clutch-test-object--with-warmup-state
     (let* ((conn-a (list :display-key "shared"))
            (conn-b (list :display-key "shared"))
-           (entries-a '((:name "ORDERS" :type "TABLE")))
-           (entries-b '((:name "AUDIT_LOG" :type "TABLE"))))
+           (entries-a '((:name "IDX_ORDERS" :type "INDEX")))
+           (entries-b '((:name "IDX_AUDIT_LOG" :type "INDEX"))))
       (should (equal conn-a conn-b))
       (should-not (eq conn-a conn-b))
       (clutch--store-object-cache conn-a entries-a)
@@ -1048,7 +890,7 @@ warmed categories and performs no lookup."
   (ert-info ("table default browse")
     (let (resolved-prompt resolved-types action-call presented)
       (cl-letf (((symbol-function 'clutch--resolve-object-entry)
-                 (lambda (prompt _table-like-only allowed-types &rest _)
+                 (lambda (prompt allowed-types &rest _)
                    (setq resolved-prompt prompt)
                    (setq resolved-types allowed-types)
                    '(:name "ORDERS" :type "TABLE")))
@@ -1081,71 +923,59 @@ warmed categories and performs no lookup."
 
 (ert-deftest clutch-test-jump-on-table-at-point-in-console-prompts-before-browse ()
   "The picker browses the table at point or an explicitly selected alternative."
-  (skip-unless (sqlite-available-p))
   (clutch-test--with-isolated-metadata-caches
-    (let ((conn (clutch-db-sqlite-connect '(:database ":memory:"))))
-      (unwind-protect
-          (save-window-excursion
-            (clutch-db-query conn "CREATE TABLE orders (main_only TEXT)")
-            (clutch-db-query conn "ATTACH ':memory:' AS aux")
-            (clutch-db-query conn "CREATE TABLE aux.orders (aux_only TEXT)")
-            (clutch-db-query conn "CREATE TEMP TABLE orders (temp_only TEXT)")
-            (pcase-dolist (`(,table-name ,column) '(("aux.orders" "aux_only")
-                                                    ("aux.orders" "main_only")
-                                                    ("orders" "temp_only")))
-              (with-temp-buffer
-                (switch-to-buffer (current-buffer))
-                (clutch-mode)
-                (setq-local clutch-connection conn)
-                (insert "SELECT * FROM " table-name ";")
-                (search-backward "orders")
-                (cl-letf (((symbol-function 'completing-read)
-                           (lambda (_prompt table pred _require initial _hist default &rest _)
-                             (if (equal column "main_only")
-                                 (let ((choices (all-completions "orders" table pred)))
-                                   (should (length= choices 2))
-                                   (car (remove (or initial default) choices)))
-                               (or initial default)))))
-                  (call-interactively #'clutch-jump))
-                (goto-char (point-min))
-                (re-search-forward "^SELECT \\* FROM \".*;$")
-                (should (equal (clutch-db-result-column-names
-                                (clutch-db-result-columns (clutch-db-query conn (match-string 0))))
-                               (list column))))))
-        (clutch-db-disconnect conn)))))
+    (clutch-test--with-sqlite-connection conn
+      (clutch-db-query conn "CREATE TABLE orders (main_only TEXT)")
+      (clutch-db-query conn "ATTACH ':memory:' AS aux")
+      (clutch-db-query conn "CREATE TABLE aux.orders (aux_only TEXT)")
+      (clutch-db-query conn "CREATE TEMP TABLE orders (temp_only TEXT)")
+      (pcase-dolist (`(,source ,column) '(("SELECT count(*) FROM aux.orders" "aux_only")
+                                         ("SELECT count(*) FROM aux.orders;" "main_only")
+                                         ("SELECT count(*) FROM orders;\nSELECT 1;" "temp_only")))
+        (save-window-excursion
+          (with-temp-buffer
+            (switch-to-buffer (current-buffer))
+            (clutch-mode)
+            (setq-local clutch-connection conn)
+            (insert source)
+            (search-backward "orders")
+            (let ((completing-read-function
+                   (lambda (_prompt table pred _require initial _hist default &rest _)
+                     (if (equal column "main_only")
+                         (let ((choices (all-completions "orders" table pred)))
+                           (should (length= choices 2))
+                           (car (remove (or initial default) choices)))
+                       (or initial default)))))
+              (call-interactively (key-binding (kbd "C-c C-j"))))
+            (should (string-prefix-p (car (split-string source "\n")) (buffer-string)))
+            (call-interactively (key-binding (kbd "C-c C-c")))
+            (with-current-buffer clutch--last-result-buffer
+              (unwind-protect
+                  (should (equal (car clutch--result-columns) column))
+                (kill-buffer)))))))))
 
 (ert-deftest clutch-test-jump-on-collection-at-point-in-mongodb-console-browses ()
-  "Jump should treat MongoDB collections as primary browseable objects."
-  (let ((clutch--object-cache (make-hash-table :test 'eq)))
-    (puthash 'fake-mongodb-conn
-             (list :entries nil
-                   :loaded-categories (copy-sequence clutch--object-categories))
-             clutch--object-cache)
+  "Jump offers all collections with the one at point preselected."
+  (clutch-test-object--with-warmup-state
     (with-temp-buffer
       (clutch-mongodb-mode)
       (insert "db.users.find()")
       (search-backward "users")
-      (setq-local clutch-connection 'fake-mongodb-conn)
-      (let (read-args action-call)
-        (cl-letf (((symbol-function 'clutch-db-live-p)
-                   (lambda (_conn) t))
-                  ((symbol-function 'clutch-db-browseable-object-entries)
+      (setq-local clutch-connection (make-clutch-test-conn :backend 'mongodb))
+      (let ((completing-read-function
+             (lambda (prompt candidates _pred _require initial &rest _)
+               (should (equal prompt "Jump to object: "))
+               (should (equal initial "users"))
+               (should (equal (all-completions "" candidates) '("orders" "users")))
+               initial))
+            action-call)
+        (cl-letf (((symbol-function 'clutch-db-browseable-object-entries)
                    (lambda (_conn)
                      '((:name "users" :schema "app" :type "COLLECTION")
                        (:name "orders" :schema "app" :type "COLLECTION"))))
-                  ((symbol-function 'clutch-object-read)
-                   (lambda (prompt &optional initial-input allowed-types)
-                     (setq read-args
-                           (list prompt initial-input allowed-types))
-                     '(:name "users" :schema "app" :type "COLLECTION")))
                   ((symbol-function 'clutch--run-object-action)
-                   (lambda (entry action-id)
-                     (setq action-call (list entry action-id)))))
+                   (lambda (entry action) (setq action-call (list entry action)))))
           (clutch-jump)
-          (should (equal read-args
-                         (list "Jump to object: "
-                               '(:name "users" :schema "app" :type "COLLECTION")
-                               clutch-primary-object-types)))
           (should (equal action-call
                          '((:name "users" :schema "app" :type "COLLECTION")
                            browse))))))))
@@ -1186,15 +1016,15 @@ warmed categories and performs no lookup."
                 (list 'read local "ord"))
           (list "remote search required" "REMOTE" local nil '(search))
           (list "single remote hit" "REMOTE" local
-                (list :attempted t :hits single)
+                (list :hits single)
                 (list 'return (car single)))
           (list "multiple remote hits" "AUDIT" local
-                (list :attempted t :hits multiple)
+                (list :hits multiple)
                 (list 'read multiple "AUDIT"))
-          (list "no remote hit" "MISSING" local '(:attempted t)
+          (list "no remote hit" "MISSING" local '(:hits nil)
                 (list 'missing local))
           (list "refreshed fallback" "MISSING" local
-                (list :attempted t :full-entries full)
+                (list :hits nil :full-entries full)
                 (list 'missing full))))
       (pcase-let ((`(,label ,symbol ,entries ,search ,expected) case))
         (ert-info ((format "case: %s" label))
@@ -1203,58 +1033,47 @@ warmed categories and performs no lookup."
                          expected)))))))
 
 (ert-deftest clutch-test-on-demand-object-search-contract ()
-  "On-demand search should merge a permitted refresh only when needed."
-  (let ((remote '((:name "ORDERS" :type "TABLE")))
-        (refreshed '((:name "ORDERS" :type "TABLE")
-                     (:name "ORDER_PROC" :type "PROCEDURE")
-                     (:name "ORDER_TRIGGER" :type "TRIGGER")
-                     (:name "OTHER_PROC" :type "PROCEDURE")))
-        (refresh-count 0))
-    (cl-letf (((symbol-function 'clutch-db-search-table-entries)
-               (lambda (_conn prefix)
-                 (should (equal prefix "ORDER"))
-                 remote))
-              ((symbol-function 'clutch--object-cache-complete-p)
-               (lambda (_conn) nil))
-              ((symbol-function 'clutch--object-entries)
-               (lambda (_conn &optional refresh)
-                 (should refresh)
-                 (cl-incf refresh-count)
-                 refreshed)))
-      (let ((result (clutch--on-demand-object-search
-                     'fake-conn "ORDER" nil '("TABLE" "PROCEDURE"))))
-        (should (plist-get result :attempted))
-        (should (equal (plist-get result :hits)
-                       '((:name "ORDERS" :type "TABLE")
-                         (:name "ORDER_PROC" :type "PROCEDURE"))))
-        (should (equal (plist-get result :full-entries)
-                       '((:name "ORDERS" :type "TABLE")
-                         (:name "ORDER_PROC" :type "PROCEDURE")
-                         (:name "OTHER_PROC" :type "PROCEDURE")))))
-      (let ((result (clutch--on-demand-object-search
-                     'fake-conn "ORDER" t '("TABLE"))))
-        (should (equal (plist-get result :hits) remote))
-        (should-not (plist-get result :full-entries)))
-      (should (= refresh-count 1)))))
+  "Search tables alone on browse and include other allowed types on describe."
+  (clutch-test-object--with-warmup-state
+    (let ((remote '((:name "ORDERS" :type "TABLE")))
+          (types '("TABLE" "PROCEDURE"))
+          categories)
+      (cl-letf (((symbol-function 'clutch-db-search-table-entries)
+                 (lambda (_conn prefix)
+                   (should (equal prefix "ORDER"))
+                   remote))
+                ((symbol-function 'clutch-db-list-objects)
+                 (lambda (_conn category)
+                   (push category categories)
+                   (pcase category
+                     ('procedures '((:name "ORDER_PROC" :type "PROCEDURE")
+                                    (:name "OTHER_PROC" :type "PROCEDURE")))
+                     ('triggers '((:name "ORDER_TRIGGER" :type "TRIGGER")))))))
+        (should (equal (plist-get (clutch--on-demand-object-search
+                                   'fake-conn "ORDER" t '("TABLE") nil)
+                                  :hits)
+                       remote))
+        (should-not categories)
+        (let ((result (clutch--on-demand-object-search 'fake-conn "ORDER" nil types nil)))
+          (should (equal (plist-get result :hits)
+                         '((:name "ORDERS" :type "TABLE")
+                           (:name "ORDER_PROC" :type "PROCEDURE"))))
+          (should (clutch--object-cache-complete-p 'fake-conn)))
+        (should (length= categories (length clutch--object-categories)))))))
 
 (ert-deftest clutch-test-on-demand-object-search-keeps-overloads ()
-  "On-demand search should keep same-name routines with different identities.
-PostgreSQL overloads differ only in their OID, which a merge by name, type
-and schema ignored, so the search offered the first overload alone."
-  (let ((overloads '((:name "area" :type "FUNCTION" :schema "public"
-                      :identity "OID:16401")
-                     (:name "area" :type "FUNCTION" :schema "public"
-                      :identity "OID:16402"))))
-    (cl-letf (((symbol-function 'clutch-db-search-table-entries)
-               (lambda (&rest _args) nil))
-              ((symbol-function 'clutch--object-cache-complete-p)
-               (lambda (_conn) nil))
-              ((symbol-function 'clutch--object-entries)
-               (lambda (_conn &optional _refresh) overloads)))
-      (should (equal (plist-get (clutch--on-demand-object-search
-                                 'fake-conn "area" nil nil)
-                                :hits)
-                     overloads)))))
+  "Both PostgreSQL overloads must survive discovery and reach the picker."
+  (clutch-test-object--with-warmup-state
+    (let ((overloads '((:name "area" :type "FUNCTION" :schema "public"
+                        :identity "OID:16401")
+                       (:name "area" :type "FUNCTION" :schema "public"
+                        :identity "OID:16402"))))
+      (cl-letf (((symbol-function 'clutch-db-list-objects)
+                 (lambda (_conn category) (and (eq category 'functions) overloads))))
+        (should (equal (plist-get (clutch--on-demand-object-search
+                                   'fake-conn "area" nil nil nil)
+                                  :hits)
+                       overloads))))))
 
 (ert-deftest clutch-test-resolve-known-object-does-not-list-schema ()
   "Known command targets must resolve without a remote name lookup."
@@ -1267,78 +1086,68 @@ and schema ignored, so the search offered the first overload alone."
               (transient-current-command
                (and (eq source 'transient) 'clutch-object-actions-menu))
               (clutch--object-action-entry (and (eq source 'transient) entry)))
-          (cl-letf (((symbol-function 'clutch--object-name-matches)
+          (cl-letf (((symbol-function 'clutch--object-lookup-at-point)
                      (lambda (&rest _) (ert-fail "Unexpected schema lookup"))))
-            (should (equal (clutch--resolve-object-entry "Table: " t) entry))))))))
+            (should (equal (clutch--resolve-object-entry "Table: " '("TABLE")) entry))))))))
 
 (ert-deftest clutch-test-resolve-object-entry-effect-boundaries ()
-  "The real resolver should avoid remote I/O for local and dead paths."
-  (let ((entries '((:name "ORDERS" :type "TABLE")
-                   (:name "ORDER_ITEMS" :type "TABLE")))
-        object-alive reader-call remote-called messages)
-    (cl-letf (((symbol-function 'clutch--connection-alive-p)
-               (lambda (_conn) t))
-              ((symbol-function 'clutch-db-live-p)
-               (lambda (_conn) object-alive))
-              ((symbol-function 'clutch--object-entries)
-               (lambda (_conn &optional _refresh) entries))
-              ((symbol-function 'clutch-db-search-table-entries)
-               (lambda (&rest _args) (setq remote-called t)))
-              ((symbol-function 'clutch--object-entry-reader)
-               (lambda (conn prompt candidates &optional initial)
-                 (setq reader-call
-                       (list conn prompt candidates initial))
-                 (car candidates)))
-              ((symbol-function 'message)
-               (lambda (format-string &rest args)
-                 (push (apply #'format format-string args) messages))))
-      (with-temp-buffer
-        (insert "ord")
-        (setq-local clutch-connection 'fake-conn)
-        (setq object-alive t)
-        (should (equal (clutch--resolve-object-entry "Describe: ")
-                       (car entries)))
-        (should (equal reader-call
-                       (list 'fake-conn "Describe: " entries "ord")))
-        (should (equal clutch-browser-current-object (car entries)))
-        (should-not remote-called))
-      (setq object-alive nil reader-call nil messages nil)
-      (with-temp-buffer
-        (insert "MISSING")
-        (setq-local clutch-connection 'fake-conn)
-        (clutch--resolve-object-entry "Describe: ")
-        (should (equal (nth 3 reader-call) nil))
-        (should (string-match-p "MISSING" (car messages)))
-        (should-not remote-called)))))
+  "Describe and jump list tables once.  Jump only needs browseable objects."
+  (clutch-test-object--with-warmup-state
+    (pcase-dolist (`(,name ,key) '(("ord" "C-c C-d") ("customer_id" "C-c C-d")
+                                  ("customer_id" "C-c C-j")))
+      (ert-info ((format "%s on %s" key name))
+        (with-temp-buffer
+          (clutch-mode)
+          (insert "SELECT customer_id FROM " (if (equal name "ord") name "order_summary"))
+          (search-backward name)
+          (setq-local clutch-connection
+                      (make-clutch-test-conn :backend 'pg :table "order_summary"
+                                             :columns '((:name "customer_id" :type "int"))))
+          (let ((listings 0) categories
+                (completing-read-function
+                 (lambda (_prompt candidates _pred _require initial &rest _)
+                   (should (equal initial (and (equal name "ord") "ord")))
+                   (car (all-completions "order_summary" candidates)))))
+            (cl-letf (((symbol-function 'clutch-db-browseable-object-entries)
+                       (lambda (_conn)
+                         (cl-incf listings)
+                         '((:name "order_summary" :type "VIEW")
+                           (:name "order_items" :type "TABLE"))))
+                      ((symbol-function 'clutch-db-list-objects)
+                       (lambda (_conn category) (push category categories) nil)))
+              (save-window-excursion
+                (let ((view (call-interactively (key-binding (kbd key)))))
+                  (if (equal key "C-c C-j")
+                      (progn
+                        (should-not categories)
+                        (should (string-suffix-p "SELECT * FROM \"order_summary\"" (buffer-string))))
+                    (with-current-buffer view
+                      (should (string-search "order_summary (VIEW)" (buffer-string))))
+                    (kill-buffer view))))
+              (clutch--cancel-object-warmup clutch-connection)
+              (should (= listings 1)))))))))
 
 (ert-deftest clutch-test-resolve-object-entry-search-errors-surface ()
   "Backend search failures should reach the real resolver's caller."
-  (cl-letf (((symbol-function 'clutch--connection-alive-p)
-             (lambda (_conn) t))
-            ((symbol-function 'clutch-db-live-p)
-             (lambda (_conn) t))
-            ((symbol-function 'clutch--object-entries)
-             (lambda (&rest _args) nil))
+  (cl-letf (((symbol-function 'clutch-db-browseable-object-entries)
+             (lambda (_conn) nil))
             ((symbol-function 'clutch-db-search-table-entries)
              (lambda (&rest _args)
                (signal 'clutch-db-error '("remote search failed")))))
     (with-temp-buffer
       (insert "REMOTE_ONLY")
-      (setq-local clutch-connection 'fake-conn)
+      (setq-local clutch-connection (make-clutch-test-conn :backend 'pg))
       (should-error (clutch--resolve-object-entry "Describe: ")
                     :type 'clutch-db-error))))
 
 (ert-deftest clutch-test-object-at-point-prefers-table-over-public-synonym ()
   "Symbol resolution should prefer concrete schema objects over PUBLIC synonyms."
   (with-temp-buffer
-    (setq-local clutch-connection 'fake-conn)
-    (cl-letf (((symbol-function 'clutch-db-live-p)
-               (lambda (_conn) t))
-              ((symbol-function 'thing-at-point)
-               (lambda (&rest _) "ORDER_QUEUE"))
-              ((symbol-function 'clutch--object-matches-by-name)
-               (lambda (_conn name &optional _table-like-only _allowed-types)
-                 (should (equal name "ORDER_QUEUE"))
+    (clutch-mode)
+    (insert "SELECT * FROM ORDER_QUEUE")
+    (setq-local clutch-connection (make-clutch-test-conn :backend 'pg))
+    (cl-letf (((symbol-function 'clutch-db-browseable-object-entries)
+               (lambda (_conn)
                  '((:name "ORDER_QUEUE" :type "PUBLIC SYNONYM"
                     :schema "SYS" :source-schema "PUBLIC")
                    (:name "ORDER_QUEUE" :type "TABLE"
@@ -1377,35 +1186,6 @@ and schema ignored, so the search offered the first overload alone."
                         :schema "APP" :source-schema "APP"))))
       (when scheduled
         (should (equal (car scheduled) clutch-object-warmup-idle-delay-seconds))))))
-
-(ert-deftest clutch-test-object-entries-refresh-uses-browseable-contract ()
-  "Full refresh should preserve backend-specific browseable snapshot bounds."
-  (clutch-test-object--with-warmup-state
-   (let ((browseable-calls 0)
-         categories
-         stored)
-     (cl-letf (((symbol-function 'clutch-db-browseable-object-entries)
-                (lambda (_conn)
-                  (cl-incf browseable-calls)
-                  '((:name "cache:1" :type "KEY"))))
-               ((symbol-function 'clutch-db-list-table-entries)
-                (lambda (&rest _)
-                  (ert-fail "refresh bypassed browseable object contract")))
-               ((symbol-function 'clutch-db-search-table-entries)
-                (lambda (&rest _)
-                  (ert-fail "refresh repeated empty-prefix object search")))
-               ((symbol-function 'clutch-db-list-objects)
-                (lambda (_conn category)
-                  (push category categories)
-                  nil))
-               ((symbol-function 'clutch--store-object-cache)
-                (lambda (_conn entries)
-                  (setq stored entries))))
-       (should (equal (clutch--object-entries 'fake-conn t)
-                      '((:name "cache:1" :type "KEY"))))
-       (should (= browseable-calls 1))
-       (should (equal (nreverse categories) clutch--object-categories))
-       (should (equal stored '((:name "cache:1" :type "KEY"))))))))
 
 (ert-deftest clutch-test-safe-completion-call-records-debug-event-on-db-errors ()
   "Recoverable completion metadata errors should surface in the debug buffer."
@@ -1459,12 +1239,12 @@ and schema ignored, so the search offered the first overload alone."
             (should reply)
             (let ((entries '((:name "ORDER_IDX" :type "INDEX" :schema "APP" :source-schema "APP"))))
               (funcall reply entries)
-              (should (equal (clutch--object-cache-type-entries conn "INDEX") entries)))
-            (clutch--schedule-object-warmup conn)
-            (funcall timer-fn)
-            (clutch--invalidate-object-warmup conn)
-            (funcall reply '((:name "STALE_SEQ" :type "SEQUENCE")))
-            (should-not (clutch--object-cache-type-entries conn "SEQUENCE"))
+              (should (equal (clutch--object-cache-entries conn) entries))
+              (clutch--schedule-object-warmup conn)
+              (funcall timer-fn)
+              (clutch--invalidate-object-warmup conn)
+              (funcall reply '((:name "STALE_SEQ" :type "SEQUENCE")))
+              (should (equal (clutch--object-cache-entries conn) entries)))
             (let ((text (clutch-test--debug-buffer-string)))
               (dolist (fragment '("Operation: object-warmup" "Phase: submit"
                                   "Phase: success" "Phase: stale-drop"))
@@ -1625,16 +1405,9 @@ alone does not bound how long completion blocks."
   (with-temp-buffer
     (setq-local clutch-connection 'fake-conn
                 clutch-browser-current-object '(:name "ORDER_QUEUE" :type "TABLE"))
-    (cl-letf (((symbol-function 'clutch-db-live-p)
-               (lambda (_conn) t))
-              ((symbol-function 'thing-at-point)
-               (lambda (&rest _) "ORDER_QUEUE_ARCHIVE"))
-              ((symbol-function 'clutch--object-matches-by-name)
-               (lambda (_conn name &optional _table-like-only _allowed-types)
-                 (should (equal name "ORDER_QUEUE_ARCHIVE"))
-                 '((:name "ORDER_QUEUE_ARCHIVE" :type "TABLE")))))
-      (should (equal (clutch--resolve-object-entry "Referenced by: ")
-                     '(:name "ORDER_QUEUE" :type "TABLE"))))))
+    (insert "ORDER_QUEUE_ARCHIVE")
+    (should (equal (clutch--resolve-object-entry "Referenced by: ")
+                   '(:name "ORDER_QUEUE" :type "TABLE")))))
 
 ;;;; Object — Embark integration
 
@@ -1656,9 +1429,7 @@ alone does not bound how long completion blocks."
     (setq-local major-mode 'sql-mode)
     (setq-local clutch-browser-current-object '(:name "PROCESS_ORDER" :type "PROCEDURE"))
     (cl-letf (((symbol-function 'clutch-db-live-p)
-               (lambda (_conn) t))
-              ((symbol-function 'clutch-object-at-point)
-               (lambda () nil)))
+               (lambda (_conn) t)))
       (should (equal (clutch--embark-object-target)
                      '(clutch-object (:name "PROCESS_ORDER" :type "PROCEDURE"))))))
   (let ((clutch--object-dispatch-entry '(:name "ORDERS" :type "TABLE")))
@@ -1787,35 +1558,27 @@ alone does not bound how long completion blocks."
 
 (ert-deftest clutch-test-object-browseable-snapshot-listed-once-per-schema-generation ()
   "The browseable snapshot is listed once and reused until the schema cache changes.
-Every object view and every warmup step merges it in; on a large schema one
-listing costs seconds, so listing per call made a describe pay it twice."
+Warming indexes must not list tables again or hide them from the picker."
   (clutch-test-object--with-warmup-state
    (let ((clutch--table-metadata-cache (make-hash-table :test 'eq))
+         (conn (make-clutch-jdbc-conn :params '(:driver oracle)))
          (listings 0)
          (entries '((:name "ORDERS" :type "TABLE" :schema "APP" :source-schema "APP"))))
-     (cl-letf (((symbol-function 'clutch-db-object-name-search-p) (lambda (_conn) t))
-               ((symbol-function 'clutch-db-live-p) (lambda (_conn) nil))
-               ((symbol-function 'clutch-db-browseable-object-entries)
+     (cl-letf (((symbol-function 'clutch-db-browseable-object-entries)
                 (lambda (_conn) (cl-incf listings) entries)))
-       (should (equal (clutch--browseable-object-entries 'fake-conn) entries))
-       (clutch--browseable-object-entries 'fake-conn)
-       (clutch--partial-object-entries 'fake-conn)
-       ;; A warmup step storing its category must not list the tables again.
-       (clutch--store-object-cache-type-entries
-        'fake-conn "INDEX"
-        '((:name "IX_ORDERS" :type "INDEX" :schema "APP" :target-table "ORDERS")))
+       (should (equal (clutch--browseable-object-entries conn) entries))
+       (let ((index '(:name "IX_ORDERS" :type "INDEX" :schema "APP" :target-table "ORDERS")))
+         (clutch--store-object-category conn 'indexes (list index))
+         (should (equal (clutch--object-entries conn)
+                        (append entries (list index)))))
        (should (= listings 1))
-       (clutch--handle-schema-cache-updated 'fake-conn 'invalidated)
-       (clutch--browseable-object-entries 'fake-conn)
-       (should (= listings 2))
-       (clutch--browseable-object-entries 'fake-conn t)
-       (should (= listings 3))))))
+       (clutch--handle-schema-cache-updated conn 'invalidated)
+       (clutch--browseable-object-entries conn)
+       (should (= listings 2))))))
 
 (ert-deftest clutch-test-object-related-entries-never-list-the-schema ()
   "Related indexes and triggers never list the schema, cold or warm.
-Once the warmup has loaded a category its cache is used; before that only
-the described table's objects are asked for, which backends with a
-table-scoped lookup (JDBC) answer and the others answer with nil."
+Use the warmed category when available and a table lookup otherwise."
   (clutch-test-object--with-warmup-state
    (let ((clutch--table-metadata-cache (make-hash-table :test 'eq))
          (index '(:name "IX_ORDERS" :type "INDEX" :schema "APP" :target-table "ORDERS"))
@@ -1826,17 +1589,20 @@ table-scoped lookup (JDBC) answer and the others answer with nil."
                ((symbol-function 'clutch-db-list-objects)
                 (lambda (&rest _) (ert-fail "related entries listed a category")))
                ((symbol-function 'clutch-db-table-objects)
-                (lambda (_conn table category)
-                  (push (list table category) asked)
+                (lambda (_conn table category &optional schema _catalog)
+                  (push (list table category schema) asked)
                   (and (eq category 'indexes) (list index)))))
-       (should (equal (clutch--object-related-entries 'fake-conn entry "INDEX")
+       (should (equal (clutch--object-related-entries 'fake-conn entry 'indexes)
                       (list index)))
-       (should (equal asked '(("ORDERS" indexes))))
+       (should (equal asked '(("ORDERS" indexes "APP"))))
        (setq asked nil)
-       (clutch--store-object-cache-type-entries 'fake-conn "INDEX" (list index))
-       (should (equal (clutch--object-related-entries 'fake-conn entry "INDEX")
+       (clutch--store-object-category 'fake-conn 'indexes (list index))
+       (should (equal (clutch--object-related-entries 'fake-conn entry 'indexes)
                       (list index)))
-       (should-not asked)))))
+       (should-not asked)
+       (cl-letf (((symbol-function 'clutch-db-current-schema) (lambda (_) "ARCHIVE")))
+         (clutch--object-related-entries 'fake-conn entry 'indexes)
+         (should (equal asked '(("ORDERS" indexes "APP")))))))))
 
 (ert-deftest clutch-test-object-name-match-any-type-never-lists-on-a-search-backend ()
   "Resolving any object type on a name-search backend must not list the schema.
@@ -1854,28 +1620,11 @@ categories, so an index resolves once the warmup has loaded indexes."
                 (lambda (_conn prefix)
                   (should (equal prefix "orders"))
                   (list table))))
-       (should (equal (clutch--object-matches-by-name 'fake-conn "orders") (list table)))
-       (clutch--store-object-cache-type-entries 'fake-conn "INDEX" (list index))
-       (should (equal (clutch--object-matches-by-name 'fake-conn "orders")
+       (should (equal (plist-get (clutch--object-lookup 'fake-conn "orders" nil) :matches)
+                      (list table)))
+       (clutch--store-object-category 'fake-conn 'indexes (list index))
+       (should (equal (plist-get (clutch--object-lookup 'fake-conn "orders" nil) :matches)
                       (list table index)))))))
-
-(ert-deftest clutch-test-object-type-entries-tables-come-from-the-snapshot ()
-  "The table-type lookup reads the cached snapshot now that a category store
-no longer merges tables into the object cache; the snapshot is listed once."
-  (clutch-test-object--with-warmup-state
-   (let ((clutch--table-metadata-cache (make-hash-table :test 'eq))
-         (table '(:name "ORDERS" :type "TABLE" :schema "APP" :source-schema "APP"))
-         (index '(:name "IX_ORDERS" :type "INDEX" :schema "APP" :target-table "ORDERS"))
-         (listings 0))
-     (cl-letf (((symbol-function 'clutch-db-object-name-search-p) (lambda (_conn) t))
-               ((symbol-function 'clutch-db-live-p) (lambda (_conn) nil))
-               ((symbol-function 'clutch-db-browseable-object-entries)
-                (lambda (_conn) (cl-incf listings) (list table))))
-       (clutch--store-object-cache-type-entries 'fake-conn "INDEX" (list index))
-       (should (equal (clutch--object-type-entries 'fake-conn "TABLE") (list table)))
-       (should (equal (clutch--object-type-entries 'fake-conn "INDEX") (list index)))
-       (should (equal (clutch--object-type-entries 'fake-conn "TABLE") (list table)))
-       (should (= listings 1))))))
 
 (ert-deftest clutch-test-object-browseable-snapshot-is-live-without-name-search ()
   "Backends that list objects quickly list them on every call.

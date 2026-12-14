@@ -318,24 +318,6 @@ Driving a Transient menu this way runs its real suffixes and switches."
     (delete-region beg end)
     (insert value)))
 
-(defmacro clutch-test--with-connection-data-model (spec &rest body)
-  "Run BODY with SPEC identifying a test connection's backend data model.
-SPEC is (CONN BACKEND MODEL)."
-  (declare (indent 1) (debug ((form form form) body)))
-  (pcase-let ((`(,conn ,backend ,model) spec))
-    `(let ((clutch-test--conn ,conn)
-           (clutch-test--backend ,backend)
-           (clutch-test--model ,model))
-       (cl-letf (((symbol-function 'clutch-db-backend-key)
-                  (lambda (conn)
-                    (should (eq conn clutch-test--conn))
-                    clutch-test--backend))
-                 ((symbol-function 'clutch-backend-data-model)
-                  (lambda (backend)
-                    (should (eq backend clutch-test--backend))
-                    clutch-test--model)))
-         ,@body))))
-
 (defun clutch-test--init-result-state (spec)
   "Initialize the current buffer as a small result buffer.
 SPEC is a plist.  Common keys are :columns, :column-defs, :rows,

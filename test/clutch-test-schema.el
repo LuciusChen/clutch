@@ -241,7 +241,7 @@ MySQL access errors name the host pattern, as in \\='u\\='@\\='%\\='."
         described)
     (cl-letf (((symbol-function 'clutch-db-live-p)
                (lambda (_conn) t))
-              ((symbol-function 'clutch--object-entries)
+              ((symbol-function 'clutch-db-browseable-object-entries)
                (lambda (_conn)
                  '((:name "users" :type "TABLE"))))
               ((symbol-function 'clutch--object-entry-reader)
@@ -622,14 +622,15 @@ MySQL access errors name the host pattern, as in \\='u\\='@\\='%\\='."
             (clutch-connection (make-clutch-test-conn))
             (clutch--result-source-table "users")
             (clutch--row-identity '(:source-token "users"))
-            (clutch--result-columns '("id" "Name" "NAME" "name" "alias"))
-            (clutch--result-column-defs (append (make-list 4 nil)
-                                                '((:source-column "cafe" :unresolved-source t))))
+            (clutch--result-columns '("ID" "name"))
+            (clutch--result-column-defs '((:name "ID") (:name "name")))
             (details '((:name "ID") (:name "Name") (:name "NAME") (:name "café" :type "int")))
             reply)
-       (clutch--set-table-metadata clutch-connection "users" :column-details details)
+       ;; A projected document field "name" need not be the stored field "Name".
+       (clutch--set-table-metadata clutch-connection "users" :column-details
+                                   '((:name "ID") (:name "Name")))
        (should (equal (clutch--result-column-details clutch-connection "users")
-                      (append (butlast details) '(nil nil))))
+                      '((:name "ID") nil)))
        ;; SELECT * omits a catalog column; the alias uses the database collation.
        (clutch--set-table-metadata clutch-connection "users" :column-details
                                    (append details '((:name "period_end"))))
@@ -656,6 +657,8 @@ MySQL access errors name the host pattern, as in \\='u\\='@\\='%\\='."
          (clutch-result-column-info)
          (should (functionp reply))
          (funcall reply '(("cafe" . "café") (star "ID" "Name" "NAME" "café")))
+         (should (equal (clutch--result-column-details clutch-connection "users")
+                        (append details '(nil) (last details))))
          (should (assq 5 clutch--fk-info))
          (should (string-match-p "Type: int" (clutch-result-column-info)))))))
   (should-not (clutch--result-column-details

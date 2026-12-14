@@ -179,10 +179,6 @@ Leading comments are stripped first: routing a commented SELECT to
   "Escape NAME as a SQLite identifier (double-quoted)."
   (clutch-db-sqlite--escape-id name))
 
-(cl-defmethod clutch-db--source-table-schema ((_conn clutch-db-sqlite-conn) token)
-  "Return the attached database that SQL table TOKEN names, or nil."
-  (clutch-db-sql-table-schema token))
-
 (defun clutch-db-sqlite--schema-prefix (schema)
   "Return the prefix that puts a name in attached database SCHEMA.
 It is empty when SCHEMA is nil, which leaves the name to SQLite's search

@@ -2562,11 +2562,7 @@ throughout."
                                (setq checking nil))
                              (should (= namespace-reads 0))
                              (let* ((token (concat schema ".peo_ple"))
-                                    (key (clutch--table-key
-                                          (clutch-db--source-table-name conn token)
-                                          (or (clutch-db--source-table-schema conn token)
-                                              (clutch-db-sql-table-schema token))
-                                          (clutch-db--source-table-catalog conn token))))
+                                    (key (clutch--sql-column-key conn token)))
                                (clutch-test--await
                                 (lambda () (clutch--column-details-cached-p conn key)))
                                (let ((details (clutch--cached-column-details conn key)))
@@ -2646,80 +2642,69 @@ throughout."
         (should (eq (gethash table schema 'missing) 'missing))))))
 
 (ert-deftest clutch-test-live-object-describe-uses-real-table-and-index-metadata ()
-  "Object describe should render real table/index metadata from the backend."
+  "Describe reads one table once on refresh and keeps its indexes visible."
   :tags '(:clutch-live)
   (unless (clutch-test-live-backend-capability-p :object-describe)
     (ert-skip (clutch-test-capability-skip-message :object-describe)))
   (clutch-test--with-conn conn
     (let* ((table (format "clutch_obj_desc_%d" (emacs-pid)))
            (index (format "idx_clutch_obj_desc_%d" (emacs-pid)))
-           (later (concat table "_later"))
-           describe-buffer
+           (later (format "clutch_customer_%d" (emacs-pid)))
+           views
            (drop-sql (format "DROP TABLE IF EXISTS %s" table))
            (create-sql
             (clutch-test--live-create-table-sql
              table '((id int primary) (name string))))
            (index-sql
             (format "CREATE INDEX %s ON %s (name)" index table)))
-      (let ((clutch--object-cache (make-hash-table :test 'eq))
-            (clutch--object-warmup-timers (make-hash-table :test 'eq))
-            (clutch--object-warmup-generations (make-hash-table :test 'eq))
-            (clutch--table-metadata-cache (make-hash-table :test 'eq)))
+      (cl-flet ((describe (name)
+                  (with-temp-buffer
+                    (clutch-mode)
+                    (let ((clutch-connection conn))
+                      (insert name)
+                      (let ((view (call-interactively (key-binding (kbd "C-c C-d")))))
+                        (cl-pushnew view views)
+                        view)))))
         (unwind-protect
-            (progn
+            (save-window-excursion
               (clutch-db-query conn drop-sql)
               (clutch-db-query conn create-sql)
               (clutch-db-query conn index-sql)
-              (let* ((table-entry
-                      (cl-find table
-                               (clutch-db-list-table-entries conn)
-                               :key (lambda (entry) (plist-get entry :name))
-                               :test #'string=))
-                     (_warmed-indexes
-                      (clutch--object-type-entries conn "INDEX" t))
-                     (index-entry
-                      (cl-find index
-                               (clutch-db-list-objects conn 'indexes)
-                               :key (lambda (entry) (plist-get entry :name))
-                               :test #'string=)))
-                (should table-entry)
-                (should index-entry)
-                (let ((text (clutch--object-describe-text conn table-entry)))
-                  (should (string-match-p (regexp-quote table) text))
-                  (should (string-match-p "^Columns (2)$" text))
-                  (should (string-match-p "^  id\\_>" text))
-                  (should (string-match-p "^  name\\_>" text))
-                  (should (string-match-p (regexp-quote index) text)))
-                (let ((text (clutch--object-describe-text conn index-entry)))
-                  (should (string-match-p (regexp-quote index) text))
-                  (should (string-match-p "^Columns (1)$" text))
-                  (should (string-match-p "^  name\\_>" text)))
-                (clutch--refresh-schema-cache conn)
-                (save-window-excursion
-                  (with-temp-buffer
-                    (setq-local clutch-connection conn)
-                    (setq describe-buffer (clutch-object-describe table-entry)))
-                  (with-current-buffer describe-buffer
-                    (clutch-db-query conn (format "ALTER TABLE %s ADD extra INT" table))
-                    (clutch-db-query conn (format "CREATE TABLE %s (id INT)" later))
-                    (let ((inhibit-read-only t)) (erase-buffer) (insert "stale display"))
-                    (setq-local clutch--buffer-error-details '(:summary "old"))
-                    (puthash conn (list :buffer (current-buffer) :problem '(:summary "old"))
-                             clutch--problem-records-by-conn)
-                    (clutch-describe-refresh t t)
-                    (should (string-match-p "^Columns (2)$" (buffer-string)))
-                    (should-not (string-match-p "extra" (buffer-string)))
-                    (should-not clutch--buffer-error-details)
-                    (should-not (gethash conn clutch--problem-records-by-conn))
-                    (call-interactively #'clutch-describe-refresh)
-                    (clutch-test--await
-                     (lambda () (not (eq (plist-get (clutch--schema-status-entry conn) :state)
-                                         'refreshing))))
-                    (should (string-match-p "^Columns (3)$" (buffer-string)))
-                    (should (string-match-p "^  extra\\_>" (buffer-string)))
-                    (should (not (eq (gethash later (gethash conn clutch--schema-cache) 'missing)
-                                     'missing)))))))
-          (when (buffer-live-p describe-buffer) (kill-buffer describe-buffer))
+              (clutch--refresh-schema-cache conn)
+              (clutch-test--await (lambda () (clutch--object-cache-complete-p conn)))
+              (with-current-buffer (describe index)
+                (should (string-match-p "^Columns (1)$" (buffer-string)))
+                (should (string-match-p "^  name\\_>" (buffer-string))))
+              (with-current-buffer (describe table)
+                (should (string-search table (buffer-string)))
+                (should (string-match-p "^Columns (2)$" (buffer-string)))
+                (should (string-match-p "^  id\\_>" (buffer-string)))
+                (should (string-match-p "^  name\\_>" (buffer-string)))
+                (should (string-search index (buffer-string)))
+                (clutch-db-query conn (format "ALTER TABLE %s ADD extra INT" table))
+                (clutch-db-query conn (format "CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(64))" later))
+                ;; PostgreSQL index names are unique across the schema.
+                (unless (eq clutch-test-backend 'pg)
+                  (clutch-db-query conn (format "CREATE INDEX %s ON %s (name)" index later)))
+                (let (requests)
+                  (cl-flet ((record-request (_conn name &rest _) (push name requests)))
+                    (advice-add 'clutch-db-column-details :before #'record-request)
+                    (unwind-protect (call-interactively (key-binding (kbd "g")))
+                      (advice-remove 'clutch-db-column-details #'record-request)))
+                  (should (equal requests (list table))))
+                (should (string-match-p "^Columns (3)$" (buffer-string)))
+                (should (string-match-p "^  extra\\_>" (buffer-string)))
+                (should (string-search index (buffer-string)))
+                (should-not (eq (gethash later (gethash conn clutch--schema-cache) 'missing)
+                                'missing))
+                (let ((refreshed (buffer-string)))
+                  (clutch-test--await (lambda () (clutch--object-cache-complete-p conn)))
+                  (with-current-buffer (describe table)
+                    (should (equal refreshed (buffer-string))))
+                  (unless (eq clutch-test-backend 'pg)
+                    (with-current-buffer (describe later)
+                      (should (string-search index (buffer-string))))))))
+          (mapc #'kill-buffer views)
           (ignore-errors (clutch-db-query conn (format "DROP TABLE IF EXISTS %s" later)))
           (ignore-errors (clutch-db-query conn drop-sql)))))))
 
@@ -3593,70 +3578,60 @@ drawn."
               (should (equal rows '(("after"))))))
         (ignore-errors (clutch-db-query conn drop-sql))))))
 
-(ert-deftest clutch-test-live-pg-qualified-table-changes-itself ()
-  "A result of a table in another schema should be changed by its own key.
-public has a table of the same name keyed by another column, and the
-schema is not on the search path.  Unquoted names fold to lower case and
-quoted ones keep their case, as PostgreSQL reads them, so a row inserted
-through a query that writes the whole name in upper case still goes to
-the schema's table."
+(ert-deftest clutch-test-live-qualified-table-changes-itself ()
+  "Describe and edit the qualified table using its own columns and key."
   :tags '(:clutch-live)
-  (unless (eq clutch-test-backend 'pg)
-    (ert-skip "Live backend is not PostgreSQL"))
+  (unless (memq clutch-test-backend '(pg mysql))
+    (ert-skip "Requires PostgreSQL or MySQL"))
   (clutch-test--with-conn conn
-    (let* ((schema (format "clutch_qual_%d" (emacs-pid)))
-           (quoted (format "\"Qual_%d\"" (emacs-pid)))
+    (let* ((pg (eq clutch-test-backend 'pg))
+           (schema (format "clutch_qual_%d" (emacs-pid)))
            (table (format "people_%d" (emacs-pid)))
-           (result-name (format " *clutch-pg-qualified-%d*" (emacs-pid))))
-      (cl-flet ((rows (sql)
-                  (clutch-db-result-rows (clutch-db-query conn sql)))
-                (edit-first-row (column value)
-                  (let ((row (car clutch--result-rows))
-                        (cidx (cl-position column clutch--result-columns
-                                           :test #'string=)))
-                    (clutch-result--apply-edit
-                     0 cidx value row (cons nil (nth cidx row)))
-                    (cl-letf (((symbol-function 'yes-or-no-p)
-                               (lambda (&rest _) t)))
-                      (clutch-result-submit)
-                      (clutch-test--await-queries)))))
+           (target (concat schema "." table))
+           (quoted (clutch-db-escape-identifier conn (format "Qual_%d" (emacs-pid))))
+           (people (concat quoted "." (clutch-db-escape-identifier conn "People")))
+           (sql (format "SELECT * FROM %s ORDER BY pk" (if pg (upcase target) target)))
+           (result-name (format " *clutch-qualified-%d*" (emacs-pid))))
+      (cl-flet ((rows (sql) (clutch-db-result-rows (clutch-db-query conn sql))))
         (unwind-protect
             (progn
-              (dolist (sql (list (format "CREATE TABLE public.%s (id text PRIMARY KEY)" table)
+              (dolist (ddl (list (format "CREATE TABLE %s (id varchar(20) PRIMARY KEY)" table)
                                  (format "CREATE SCHEMA %s" schema)
-                                 (format "CREATE TABLE %s.%s (pk int PRIMARY KEY, id text, nick text)"
-                                         schema table)
-                                 (format "INSERT INTO %s.%s VALUES (1, 'same', 'a'), (2, 'same', 'b')"
-                                         schema table)
+                                 (format "CREATE TABLE %s (pk int PRIMARY KEY, id text, nick text)" target)
+                                 (format "INSERT INTO %s VALUES (1, 'same', 'a'), (2, 'same', 'b')" target)
                                  (format "CREATE SCHEMA %s" quoted)
-                                 (format "CREATE TABLE %s.\"People\" (pk int PRIMARY KEY, name text)"
-                                         quoted)
-                                 (format "INSERT INTO %s.\"People\" VALUES (1, 'Cy')" quoted)))
-                (clutch-db-query conn sql))
+                                 (format "CREATE TABLE %s (pk int PRIMARY KEY, name text)" people)
+                                 (format "INSERT INTO %s VALUES (1, 'Cy')" people)))
+                (clutch-db-query conn ddl))
               (clutch-test--with-live-result-buffer result-name
-                (clutch-test--execute-live-select
-                 conn (format "SELECT * FROM %s.%s ORDER BY pk"
-                              (upcase schema) (upcase table)))
+                (clutch-test--execute-live-select conn sql)
                 (with-current-buffer result-name
-                  (should (equal (plist-get clutch--row-identity :columns) '("pk")))
-                  (setq-local clutch--pending-inserts
-                              '((("pk" . "3") ("id" . "new") ("nick" . "c"))))
-                  (edit-first-row "nick" "A"))
-                (clutch-test--execute-live-select
-                 conn (format "SELECT * FROM %s.\"People\"" quoted))
+                  (clutch-test--xtdb-stage-insert '(("pk" . "3") ("id" . "new") ("nick" . "c")))
+                  (clutch-test--xtdb-edit 0 "nick" "A")
+                  (clutch-test--xtdb-submit))
+                (clutch-test--execute-live-select conn (concat "SELECT * FROM " people))
                 (with-current-buffer result-name
-                  (should (equal (plist-get clutch--row-identity :columns) '("pk")))
-                  (edit-first-row "name" "Cz")))
-              (should (equal (rows (format "SELECT pk, nick FROM %s.%s ORDER BY pk"
-                                           schema table))
+                  (clutch-test--xtdb-edit 0 "name" "Cz")
+                  (clutch-test--xtdb-submit)))
+              (should (equal (rows (format "SELECT pk, nick FROM %s ORDER BY pk" target))
                              '((1 "A") (2 "b") (3 "c"))))
-              (should (equal (rows (format "SELECT name FROM %s.\"People\"" quoted))
-                             '(("Cz"))))
-              (should-not (rows (format "SELECT * FROM public.%s" table))))
-          (dolist (sql (list (format "DROP SCHEMA IF EXISTS %s CASCADE" schema)
-                             (format "DROP SCHEMA IF EXISTS %s CASCADE" quoted)
-                             (format "DROP TABLE IF EXISTS public.%s" table)))
-            (ignore-errors (clutch-db-query conn sql))))))))
+              (should (equal (rows (concat "SELECT name FROM " people)) '(("Cz"))))
+              (should-not (rows (concat "SELECT * FROM " table)))
+              (save-window-excursion
+                (with-temp-buffer
+                  (clutch-mode)
+                  (setq-local clutch-connection conn)
+                  (insert sql)
+                  (search-backward table)
+                  (let ((view (call-interactively (key-binding (kbd "C-c C-d")))))
+                    (unwind-protect
+                        (with-current-buffer view
+                          (should (string-match-p "^  nick\\_>" (buffer-string))))
+                      (kill-buffer view))))))
+          (dolist (name (list schema quoted))
+            (ignore-errors
+              (clutch-db-query conn (concat "DROP SCHEMA IF EXISTS " name (when pg " CASCADE")))))
+          (ignore-errors (clutch-db-query conn (concat "DROP TABLE IF EXISTS " table))))))))
 
 (ert-deftest clutch-test-live-pg-result-follows-keys-in-its-schema ()
   "Following a foreign key should open the parent in the child's schema.

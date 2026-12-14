@@ -565,24 +565,21 @@ pre-rendered text."
 (defun clutch--refresh-connection-ui (conn &optional transaction-only)
   "Refresh status in buffers attached to CONN.
 With TRANSACTION-ONLY, update transaction indicators and preserve the header.
-Schema notifications may revert derived views; a broken view should not
-stop the metadata request that triggered the notification."
+Views own their contents.  Updating status must not reload their data."
   (cl-flet ((refresh ()
-              (when (or (not transaction-only) (derived-mode-p 'clutch-result-mode))
-                (clutch--refresh-connection-render-state))
               (cond
                ((derived-mode-p 'clutch-result-mode)
+                (clutch--refresh-connection-render-state)
                 (clutch--refresh-result-status-line transaction-only))
                ((clutch--query-buffer-p)
                 (unless transaction-only (clutch--update-console-buffer-name))
                 (clutch--update-mode-line))
                ((derived-mode-p 'clutch-repl-mode) (clutch--update-mode-line))
-               (transaction-only nil)
-               ((derived-mode-p 'clutch-er-mode) (clutch--update-mode-line t))
-               ;; The parent result redraws Record when its links change.
-               ((derived-mode-p 'clutch-record-mode) (force-mode-line-update))
-               ((and (local-variable-p 'revert-buffer-function) revert-buffer-function)
-                (revert-buffer t t)))))
+               ((not transaction-only)
+                (clutch--refresh-connection-render-state)
+                (if (derived-mode-p 'clutch-er-mode)
+                    (clutch--update-mode-line t)
+                  (force-mode-line-update))))))
     (when conn
       (dolist (buf (buffer-list))
         (when (and (buffer-live-p buf)

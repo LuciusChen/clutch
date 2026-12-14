@@ -185,8 +185,8 @@ ELAPSED, when non-nil, is the operation's duration in seconds."
          (metadata (plist-put (gethash table cache) property value)))
     (puthash table metadata cache)))
 
-(defun clutch--clear-table-metadata-caches (conn table)
-  "Clear table-scoped metadata caches for TABLE on CONN."
+(defun clutch--clear-table-metadata-caches (conn table &optional keep-comment-key)
+  "Clear metadata for TABLE on CONN except the comment at KEEP-COMMENT-KEY."
   (when-let* ((schema (gethash conn clutch--schema-cache)))
     (unless (eq (gethash table schema 'missing) 'missing)
       (puthash table nil schema)))
@@ -197,7 +197,8 @@ ELAPSED, when non-nil, is the operation's duration in seconds."
       (let (keys)
         (maphash (lambda (key _value)
                    ;; Table comments are keyed by (SCHEMA . TABLE).
-                   (when (or (of-table-p key) (equal (cdr-safe key) table))
+                   (when (and (not (equal key keep-comment-key))
+                              (or (of-table-p key) (equal (cdr-safe key) table)))
                      (push key keys)))
                  cache)
         (dolist (key keys)

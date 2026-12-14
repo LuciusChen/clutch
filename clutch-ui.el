@@ -2953,39 +2953,17 @@ hscroll to that column's left border so it appears at the window edge."
 (defun clutch--goto-cell (ridx cidx)
   "Move point to the cell at ROW-IDX RIDX and COL-IDX CIDX.
 Falls back to the same row (any column), then point-min."
-  (let* ((line-pos (and (vectorp clutch--row-start-positions)
-                        (integerp ridx)
-                        (<= 0 ridx)
-                        (< ridx (length clutch--row-start-positions))
-                        (aref clutch--row-start-positions ridx)))
-         found)
-    (if line-pos
-        (progn
-          (goto-char line-pos)
-          (let ((eol (line-end-position)))
-            (setq found
-                  (or (and cidx (text-property-any (point) eol 'clutch-col-idx cidx))
-                      (text-property-not-all (point) eol 'clutch-col-idx nil)))
-            (if found
-                (goto-char found)
-              (goto-char (point-min)))))
-      (goto-char (point-min))
-      (while (and (not found)
-                  (setq found (text-property-search-forward
-                               'clutch-row-idx ridx #'eq)))
-        (let ((beg (prop-match-beginning found)))
-          (if (eq (get-text-property beg 'clutch-col-idx) cidx)
-              (goto-char beg)
-            (setq found nil))))
-      (unless found
-        ;; Fall back: find the same row, any column
-        (goto-char (point-min))
-        (if-let* ((m (text-property-search-forward 'clutch-row-idx ridx #'eq)))
-            (goto-char (prop-match-beginning m))
-          (goto-char (point-min)))))
-    (when-let* ((cell (clutch--cell-at (point))))
-      (setq clutch--last-cell-position (cons (nth 0 cell) (nth 1 cell))))
-    (clutch--ensure-point-visible-horizontally)))
+  (let (target)
+    (when-let* (((natnump ridx))
+                ((< ridx (length clutch--row-start-positions)))
+                (start (aref clutch--row-start-positions ridx)))
+      (goto-char start)
+      (let ((end (line-end-position)))
+        (setq target (or (and cidx (text-property-any start end 'clutch-col-idx cidx))
+                         (text-property-not-all start end 'clutch-col-idx nil)))))
+    (goto-char (or target (point-min))))
+  (clutch--remember-current-cell)
+  (clutch--ensure-point-visible-horizontally))
 
 (defun clutch--row-number-digits ()
   "Return the digit width needed for row numbers."

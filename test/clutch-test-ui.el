@@ -640,24 +640,14 @@
          :column-widths [4 3 5]
          :render t)
       (switch-to-buffer (current-buffer))
-      (clutch--goto-cell 1 1)
-      (let* (candidates target-index
-             (observe-target
-              (lambda (index &optional _keep-view)
-                (setq target-index index))))
-        (unwind-protect
-            (progn
-              (advice-add 'clutch-result--goto-col-idx :before observe-target)
-              (cl-letf (((symbol-function 'completing-read)
-                         (lambda (_prompt collection &rest _)
-                           (setq candidates collection)
-                           "name")))
-                (clutch-result-goto-column))
-              (should (equal candidates '("id" "name")))
-              (should (= target-index 2))
-              (should (= (get-text-property (point) 'clutch-row-idx) 1))
-              (should (= (get-text-property (point) 'clutch-col-idx) 2)))
-          (advice-remove 'clutch-result--goto-col-idx observe-target))))))
+      (clutch--goto-cell 1 nil)
+      (should (equal (clutch--cell-at (point)) '(1 1 2)))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (should (equal collection '("id" "name")))
+                   "name")))
+        (clutch-result-goto-column))
+      (should (equal (clutch--cell-at (point)) '(1 2 "bob"))))))
 
 (ert-deftest clutch-test-goto-column-centers-target-column ()
   "Column jumps should center the target column in the current window."
@@ -767,7 +757,6 @@
       (pcase-let ((`(,label ,sql ,expected) case))
         (ert-info ((format "case: %s" label))
           (let ((prep (clutch--prepare-row-identity-query 'fake-conn sql)))
-            (should (plist-get prep :augmented))
             (should (equal (plist-get prep :hidden-aliases)
                            '("clutch__rid_0")))
             (should (equal (plist-get prep :sql) expected))))))))
@@ -776,12 +765,9 @@
   "Row identity should be injected where a CTE chain reads its table."
   (cl-letf ((clutch--row-identity-cache (make-hash-table :test 'eq))
             (clutch--row-identity-cte-alias-suffix "5e55")
-            ((symbol-function 'clutch-db-row-identity-candidates)
-             (lambda (_conn _table)
-               (list (list :kind 'primary-key :name "PRIMARY"
-                           :columns '("id")))))
-            ((symbol-function 'clutch-db-escape-identifier)
-             (lambda (_conn id) (format "\"%s\"" id))))
+            (conn (make-clutch-test-conn))
+            ((symbol-function 'clutch-db-primary-key-columns)
+             (lambda (_conn _table &optional _schema _catalog) '("id"))))
     (dolist (case
              '(("WITH a AS (SELECT * FROM app.users WHERE active = 1), b AS (SELECT * FROM a) SELECT * FROM b"
                 "WITH a AS (SELECT users.*, \"id\" AS \"clutch__rid_0_5e55\" FROM app.users WHERE active = 1), b AS (SELECT * FROM a) SELECT * FROM b"
@@ -806,7 +792,7 @@
                 "users" star)))
       (pcase-let ((`(,sql ,expected ,token ,projection) case))
         (ert-info (sql)
-          (let ((prep (clutch--prepare-row-identity-query 'fake-conn sql)))
+          (let ((prep (clutch--prepare-row-identity-query conn sql)))
             (should (plist-get prep :cte))
             (should (equal (plist-get prep :sql) expected))
             (should (equal (plist-get prep :source-token) token))
@@ -883,12 +869,6 @@ sql-mode gives newlines comment-end syntax, so syntax-dependent whitespace
 classes once let the source-table token keep a trailing newline and the
 injected head became \"SELECT nil.*\" (MySQL error 1051)."
   (cl-letf ((clutch--row-identity-cache (make-hash-table :test 'eq))
-            ((symbol-function 'clutch-db--source-table-name)
-             (lambda (_conn token) (clutch-db-sql-table-name token)))
-            ((symbol-function 'clutch-db--source-table-schema)
-             (lambda (_conn token) (clutch-db-sql-table-schema token)))
-            ((symbol-function 'clutch-db--source-table-catalog)
-             (lambda (_conn _token) nil))
             ((symbol-function 'clutch-db-row-identity-candidates)
              (lambda (_conn _table &optional _schema _catalog)
                (list (list :kind 'primary-key
@@ -905,7 +885,6 @@ injected head became \"SELECT nil.*\" (MySQL error 1051)."
                           " (SELECT order_consign_id"
                           " FROM ffp_order_payoil_plan_relation);"))
              (prep (clutch--prepare-row-identity-query 'fake-conn sql)))
-        (should (plist-get prep :augmented))
         (should-not (string-match-p "\\bnil\\b" (plist-get prep :sql)))
         (should (string-prefix-p "SELECT `ffp_order_consign`.*,"
                                  (plist-get prep :sql)))))))
@@ -976,11 +955,7 @@ user for the same metadata round trips on every query."
   (let ((clutch--row-identity-cache (make-hash-table :test 'eq))
         (conn (make-clutch-db-sqlite-conn :database "/tmp/cache.db"))
         requested)
-    (cl-letf (((symbol-function 'clutch-db--source-table-schema)
-               (lambda (_conn token)
-                 (and (string-match "\\`\\(.+\\)\\.[^.]+\\'" token)
-                      (match-string 1 token))))
-              ((symbol-function 'clutch-db-row-identity-candidates)
+    (cl-letf (((symbol-function 'clutch-db-row-identity-candidates)
                (lambda (_conn table &optional schema _catalog)
                  (push (cons schema table) requested)
                  (list (list :kind 'primary-key
@@ -1252,12 +1227,11 @@ a sole * that Oracle rejects next to other columns (ORA-00923)."
                    "SELECT id, name /* shown */ FROM emp"))
       (let ((prep (clutch--prepare-row-identity-query (list 'conn) sql)))
         (should (plist-get prep :candidate))
-        (should-not (plist-get prep :augmented))
         (should (equal (plist-get prep :sql) sql))))
     (should (plist-get (clutch--prepare-row-identity-query
                         (list 'conn)
                         "SELECT id, name FROM emp WHERE id > 0 -- shown")
-                       :augmented))
+                       :hidden-aliases))
     ;; MySQL # comments before FROM must skip augmentation rather than
     ;; swallowing hidden columns and FROM into the comment line.
     (let ((mysql-conn (make-clutch-test-conn :backend 'mysql :params '(:driver mysql)))
@@ -1268,32 +1242,29 @@ a sole * that Oracle rejects next to other columns (ORA-00923)."
                      "SELECT 1 AS marker # FROM fake\nFROM page_probe"
                      "WITH c AS (SELECT 1 AS marker # loaded into the report\nFROM page_probe) SELECT * FROM c"))
         (let ((prep (clutch--prepare-row-identity-query mysql-conn sql)))
-          (should-not (plist-get prep :augmented))
           (should (equal (plist-get prep :sql) sql))
           (unless (string-prefix-p "WITH " sql)
             (should (equal (plist-get prep :table) "page_probe")))))
       (should (plist-get (clutch--prepare-row-identity-query
                           mysql-conn
                           "SELECT id FROM page_probe WHERE id > 0 # comment after FROM")
-                         :augmented))
+                         :hidden-aliases))
       ;; String literals and quoted identifiers containing `#' or `--' are not
       ;; comments and must keep hidden-key augmentation (editable results).
       (dolist (sql '("SELECT title, CONCAT('#', id) AS ticket FROM tickets ORDER BY id"
                      "SELECT title, `col#1`, 'don\\'t #' AS note FROM tickets"
                      "SELECT title, '--not a comment' FROM tickets"))
         (let ((prep (clutch--prepare-row-identity-query mysql-conn sql)))
-          (should (plist-get prep :augmented))
           (should (string-search "\"id\" AS \"clutch__rid_0\" FROM tickets"
                                  (plist-get prep :sql)))))
       (should (plist-get (clutch--prepare-row-identity-query
                           pg-conn
                           "SELECT a # b FROM page_probe")
-                         :augmented))
+                         :hidden-aliases))
       (let ((prep (clutch--prepare-row-identity-query
                    oracle-conn
                    "SELECT q'[don't -- FROM fake]' AS txt FROM page_probe")))
         (should (equal (plist-get prep :table) "page_probe"))
-        (should (plist-get prep :augmented))
         (should (equal (string-trim-right (plist-get prep :sql))
                        "SELECT q'[don't -- FROM fake]' AS txt, \"id\" AS \"clutch__rid_0\" FROM page_probe"))))))
 
@@ -1332,7 +1303,6 @@ a sole * that Oracle rejects next to other columns (ORA-00923)."
                      "SELECT u.*, ROWID AS \"clutch__rid_0\" FROM users u WHERE active = 1")))
       (let ((prep (clutch--prepare-row-identity-query
                    'oracle-conn (car case))))
-        (should (plist-get prep :augmented))
         (should (equal (plist-get prep :sql) (cadr case)))))))
 
 (ert-deftest clutch-test-row-identity-prep-skips-non-row-preserving-selects ()
@@ -1363,7 +1333,6 @@ a sole * that Oracle rejects next to other columns (ORA-00923)."
                    (lambda (_conn id) (format "\"%s\"" id))))
           (dolist (sql sqls)
             (let ((prep (clutch--prepare-row-identity-query conn sql)))
-              (should-not (plist-get prep :augmented))
               (should (equal (plist-get prep :sql) sql)))))))))
 
 (ert-deftest clutch-test-row-identity-prep-skips-oracle-dictionary-metadata ()
@@ -1383,7 +1352,6 @@ a sole * that Oracle rejects next to other columns (ORA-00923)."
         (let ((prep (clutch--prepare-row-identity-query conn sql)))
           (should (equal (plist-get prep :identity-status) 'unsupported))
           (should-not (plist-get prep :candidate))
-          (should-not (plist-get prep :augmented))
           (should (equal (plist-get prep :sql) sql))
           (should-not (string-match-p "\\bROWID\\b"
                                       (plist-get prep :sql))))))))
@@ -1405,7 +1373,6 @@ a sole * that Oracle rejects next to other columns (ORA-00923)."
         (should (equal (plist-get prep :table) "REPORTS"))
         (should (equal (plist-get prep :source-token) "APP.reports"))
         (should (eq (plist-get prep :identity-status) 'unsupported))
-        (should-not (plist-get prep :augmented))
         (should (equal (plist-get prep :sql)
                        "SELECT id FROM APP.reports"))))))
 
@@ -1576,8 +1543,7 @@ table with its schema."
                      :candidate (list :kind 'primary-key
                                       :name "PRIMARY"
                                       :columns '("id"))
-                     :hidden-aliases '("clutch__rid_0")
-                     :augmented t))
+                     :hidden-aliases '("clutch__rid_0")))
          (columns (clutch--apply-row-identity-column-metadata
                    '((:name "id") (:name "name") (:name "clutch__rid_0"))
                    prep))
@@ -1594,8 +1560,7 @@ table with its schema."
                                       :name "PRIMARY"
                                       :columns '("id"))
                      :hidden-aliases '("clutch__rid_0")
-                     :writable-projection '("manager_id" "id")
-                     :augmented t))
+                     :writable-projection '("manager_id" "id")))
          (columns (clutch--apply-row-identity-column-metadata
                    '((:name "clutch__rid_0")
                      (:name "id")
@@ -1849,26 +1814,6 @@ Point left behind made the next cell command scroll back to it."
       (should (= (get-text-property (point) 'clutch-row-idx) 2))
       (should (= (get-text-property (point) 'clutch-col-idx) 2))
       (should (= (window-hscroll) 12)))))
-
-(ert-deftest clutch-test-goto-cell-uses-row-starts-and-fallbacks ()
-  "Cell navigation should use cached row starts and fall back within a row."
-  (pcase-dolist (`(,requested ,column ,offset ,decoy)
-                 '((7 7 2 t) (99 2 3 nil)))
-    (with-temp-buffer
-      (insert "row0\nrow1\n")
-      (let* ((row0 (point-min))
-             (row1 (save-excursion
-                     (goto-char (point-min))
-                     (forward-line 1)
-                     (point)))
-             (clutch--row-start-positions (vector row0 row1)))
-        (when decoy
-          (add-text-properties (+ row0 1) (+ row0 2)
-                               '(clutch-row-idx 0 clutch-col-idx 0)))
-        (add-text-properties (+ row1 offset) (+ row1 offset 1)
-                             (list 'clutch-row-idx 1 'clutch-col-idx column))
-        (clutch--goto-cell 1 requested)
-        (should (= (point) (+ row1 offset)))))))
 
 (ert-deftest clutch-test-down-cell-stays-in-last-result-cell ()
   "Repeated row navigation should stop in the last result cell."

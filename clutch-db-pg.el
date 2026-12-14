@@ -962,13 +962,6 @@ COPY."
   "Return `lower', since PostgreSQL folds unquoted names to lower case."
   'lower)
 
-(cl-defmethod clutch-db--source-table-schema
-    ((conn clutch-db-pg--connection) token)
-  "Return the schema that SQL table TOKEN names on CONN, or nil."
-  (let ((parts (clutch-db-sql--table-raw-parts token)))
-    (when (cdr parts)
-      (clutch-db-sql-fold-identifier conn (car (last parts 2))))))
-
 (defun clutch-db-pg--relation (table schema)
   "Return SQL that resolves TABLE in SCHEMA to its oid.
 TABLE and SCHEMA are names as PostgreSQL stores them.  Without SCHEMA, the
@@ -1132,9 +1125,8 @@ Deliver the names to CALLBACK and failures to ERRBACK."
    (lambda (results) (mapcar #'car (car results)))
    callback errback nil t))
 
-(cl-defmethod clutch-db-list-table-entries
-    ((conn clutch-db-pg--connection) &optional all-schemas)
-  "Return table and view entries on CONN, across visible schemas if ALL-SCHEMAS."
+(defun clutch-db-pg--table-entries (conn predicate)
+  "Read table and view entries matching SQL PREDICATE on CONN."
   (clutch-db--translate-library-error pgsql-error
     (let ((result
            (clutch-db-pg--exec
@@ -1144,12 +1136,7 @@ Deliver the names to CALLBACK and failures to ERRBACK."
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'v') AND "
-                    (if all-schemas
-                        "n.nspname IN (SELECT schema_name FROM information_schema.schemata
-                                      WHERE schema_name <> 'information_schema'
-                                        AND left(schema_name, 3) <> 'pg_')"
-                      "n.nspname = current_schema()")
-                    " ORDER BY c.relname, n.nspname"))))
+                    predicate " ORDER BY c.relname, n.nspname"))))
       (mapcar
        (lambda (row)
          (pcase-let ((`(,name ,type ,comment ,schema) row))
@@ -1161,36 +1148,57 @@ WHERE c.relkind IN ('r', 'p', 'v') AND "
                                comment))))
        (clutch-db-pg--metadata-rows result)))))
 
+(cl-defmethod clutch-db-list-table-entries
+    ((conn clutch-db-pg--connection) &optional all-schemas)
+  "Return table and view entries on CONN, across visible schemas if ALL-SCHEMAS."
+  (clutch-db-pg--table-entries
+   conn (if all-schemas
+            "n.nspname IN (SELECT schema_name FROM information_schema.schemata
+                           WHERE schema_name <> 'information_schema'
+                             AND left(schema_name, 3) <> 'pg_')"
+          "n.nspname = current_schema()")))
+
+(cl-defmethod clutch-db-find-table-entry ((conn clutch-db-pg--connection) token)
+  "Look up the relation named by SQL TOKEN on CONN."
+  (car (clutch-db-pg--table-entries
+        conn (concat "c.oid = " (clutch-db-pg--relation
+                                 (clutch-db--source-table-name conn token)
+                                 (clutch-db--source-table-schema conn token))))))
+
 (cl-defmethod clutch-db-list-columns ((conn clutch-db-pg--connection) table)
   "Return column names for TABLE on PostgreSQL CONN."
   (clutch-db--translate-library-error pgsql-error
     (mapcar #'car (clutch-db-pg--metadata-rows
                    (clutch-db-pg--exec conn (clutch-db-pg--column-names-sql table nil))))))
 
-(defun clutch-db-pg--object-sql (category)
-  "Return the SQL for PostgreSQL object CATEGORY, or nil when unsupported."
-  (when-let* ((sql
-              (pcase category
-                ('indexes "SELECT i.indexname, i.tablename, ix.indisunique
+(defun clutch-db-pg--object-sql (category &optional table schema)
+  "Return the SQL for PostgreSQL object CATEGORY, or nil when unsupported.
+TABLE limits index and trigger queries to one table in SCHEMA."
+  (let ((scope (if schema (pgsql-escape-literal schema) "current_schema()")))
+    (pcase category
+      ('indexes
+       (concat "SELECT i.schemaname, i.indexname, i.tablename, ix.indisunique
 FROM pg_indexes i
 JOIN pg_class c ON c.relname = i.indexname
 JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = i.schemaname
 JOIN pg_index ix ON ix.indexrelid = c.oid
-WHERE i.schemaname = current_schema()
-ORDER BY i.tablename, i.indexname")
-                ('sequences "SELECT sequencename, min_value, max_value, increment_by, last_value
+WHERE i.schemaname = " scope
+               (when table (concat " AND i.tablename = " (pgsql-escape-literal table)))
+               "\nORDER BY i.tablename, i.indexname"))
+      ('sequences "SELECT schemaname, sequencename, min_value, max_value, increment_by, last_value
 FROM pg_sequences
 WHERE schemaname = current_schema()
 ORDER BY sequencename")
-                ((or 'procedures 'functions)
-                 (format "SELECT p.proname, p.oid
+      ((or 'procedures 'functions)
+       (format "SELECT n.nspname, p.proname, p.oid
 FROM pg_proc p
 JOIN pg_namespace n ON p.pronamespace = n.oid
 WHERE n.nspname = current_schema()
   AND p.prokind = %s
 ORDER BY p.proname"
-                         (pgsql-escape-literal (if (eq category 'procedures) "p" "f"))))
-                ('triggers "SELECT t.trigger_name, t.event_object_table, t.event_manipulation,
+               (pgsql-escape-literal (if (eq category 'procedures) "p" "f"))))
+      ('triggers
+       (concat "SELECT t.trigger_schema, t.trigger_name, t.event_object_table, t.event_manipulation,
         t.action_timing, pg_t.oid
 FROM information_schema.triggers t
 JOIN pg_class c ON c.relname = t.event_object_table
@@ -1198,12 +1206,10 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
                    AND n.nspname = t.event_object_schema
 JOIN pg_trigger pg_t ON pg_t.tgrelid = c.oid
                     AND pg_t.tgname = t.trigger_name
-WHERE t.trigger_schema = current_schema()
-  AND NOT pg_t.tgisinternal
-ORDER BY t.event_object_table, t.trigger_name"))))
-    ;; Return the actual schema with each row, avoiding a separate synchronous
-    ;; namespace lookup when the connection's namespace cache is cold.
-    (concat "SELECT current_schema(), " (string-remove-prefix "SELECT " sql))))
+WHERE t.trigger_schema = " scope "
+  AND NOT pg_t.tgisinternal"
+               (when table (concat " AND t.event_object_table = " (pgsql-escape-literal table)))
+               "\nORDER BY t.event_object_table, t.trigger_name")))))
 
 (defun clutch-db-pg--object-rows (category rows)
   "Convert PostgreSQL object ROWS, including their schema, for CATEGORY."
@@ -1240,12 +1246,21 @@ ORDER BY t.event_object_table, t.trigger_name"))))
                     :schema schema :source-schema schema :identity (format "OID:%s" oid)))))))
      rows)))
 
-(cl-defmethod clutch-db-list-objects ((conn clutch-db-pg--connection) category)
-  "Return object entry plists for CATEGORY on PostgreSQL CONN."
+(defun clutch-db-pg--objects (conn category &optional table schema)
+  "Read PostgreSQL objects in CATEGORY on CONN, optionally for TABLE in SCHEMA."
   (clutch-db--translate-library-error pgsql-error
-    (when-let* ((sql (clutch-db-pg--object-sql category)))
+    (when-let* ((sql (clutch-db-pg--object-sql category table schema)))
       (clutch-db-pg--object-rows category
        (clutch-db-pg--metadata-rows (clutch-db-pg--exec conn sql))))))
+
+(cl-defmethod clutch-db-list-objects ((conn clutch-db-pg--connection) category)
+  "Return object entry plists for CATEGORY on PostgreSQL CONN."
+  (clutch-db-pg--objects conn category))
+
+(cl-defmethod clutch-db-table-objects
+    ((conn clutch-db-pg--connection) table category &optional schema _catalog)
+  "Return TABLE's PostgreSQL indexes or triggers in SCHEMA on CONN for CATEGORY."
+  (clutch-db-pg--objects conn category table schema))
 
 (cl-defmethod clutch-db-list-objects-async
     ((conn clutch-db-pg--connection) category callback &optional errback)
@@ -1964,6 +1979,11 @@ XTDB has no table comments."
 
 (cl-defmethod clutch-db-list-objects ((_conn clutch-db-pg--xtdb-connection) _category)
   "Return nil, since XTDB has no indexes, sequences, routines or triggers."
+  nil)
+
+(cl-defmethod clutch-db-table-objects
+    ((_conn clutch-db-pg--xtdb-connection) _table _category &optional _schema _catalog)
+  "XTDB has no PostgreSQL indexes or triggers."
   nil)
 
 (cl-defmethod clutch-db-list-schemas ((_conn clutch-db-pg--xtdb-connection))

@@ -2294,9 +2294,7 @@ call when a backend interrupt succeeds."
            (clutch--problem-records-by-conn (make-hash-table :test 'eq))
            (clutch--schema-cache-updated-hook '(clutch--handle-schema-cache-updated))
            (clutch--metadata-state-changed-hook '(clutch--refresh-schema-status-ui))
-           allow-revert
-           (builds 0)
-           (reverts 0))
+           (builds 0))
       (unwind-protect
           (clutch-test--with-result-buffer (" *clutch-dead-query-result*")
             (dolist (buffer (list source attached))
@@ -2305,11 +2303,6 @@ call when a backend interrupt succeeds."
                             clutch--connection-params params
                             clutch--conn-sql-product 'oracle)))
             (with-current-buffer source (setq-local clutch--query-buffer-local-p t))
-            (with-current-buffer attached
-              (setq-local revert-buffer-function
-                          (lambda (&rest _)
-                            (should allow-revert)
-                            (cl-incf reverts))))
             (cl-letf (((symbol-function 'clutch-open-connection)
                        (lambda (actual-params)
                          (should (equal actual-params params))
@@ -2320,13 +2313,12 @@ call when a backend interrupt succeeds."
                 (clutch--execute first)
                 (should-not (clutch-test-conn-queries old))
                 (should (= builds 0))
-                (should (= reverts 0))
                 (should (eq clutch-connection old))
                 (should-not (clutch-db-live-p old))
-                (setq allow-revert t)
                 (clutch--execute next)))
             (should (= builds 1))
-            (should (= reverts 1))
+            (should (plist-get (buffer-local-value 'clutch--connection-render-state attached)
+                               :connected-p))
             (should-not (clutch-test-conn-queries new))
             (dolist (buffer (list source attached))
               (should (eq (buffer-local-value 'clutch-connection buffer) new))))
