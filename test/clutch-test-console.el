@@ -177,57 +177,57 @@
   (should (string-match regexp text))
   (get-text-property (match-beginning 0) 'face text))
 
-(ert-deftest clutch-test-repl-output-recreates-missing-process ()
-  "REPL output should recover when the dummy comint process is missing."
-  (with-temp-buffer
-    (unwind-protect
-        (progn
-          (clutch-repl-mode)
-          (clutch-repl--output (clutch-repl--prompt))
-          (should (process-live-p (get-buffer-process (current-buffer))))
-          (should (equal (substring-no-properties (buffer-string)) "db> ")))
-      (when-let* ((proc (get-buffer-process (current-buffer))))
-        (delete-process proc)))))
-
-(ert-deftest clutch-test-repl-send-input-recreates-missing-process ()
-  "RET in a REPL buffer should not fail when comint has no process."
-  (with-temp-buffer
-    (unwind-protect
-        (let (sent)
-          (clutch-repl-mode)
-          (insert (clutch-repl--prompt) "SELECT 1;")
-          (goto-char (point-max))
-          (cl-letf (((symbol-function 'clutch-repl--execute-and-print)
-                     (lambda (sql) (setq sent sql))))
-            (clutch-repl-send-input))
-          (should (process-live-p (get-buffer-process (current-buffer))))
-          (should (equal sent "SELECT 1;")))
-      (when-let* ((proc (get-buffer-process (current-buffer))))
-        (delete-process proc)))))
+(ert-deftest clutch-test-repl-keeps-input-with-its-connection ()
+  "Reopening a REPL preserves its session and unfinished SQL."
+  (skip-unless (sqlite-available-p))
+  (clutch-test-console--with-temp-directory dir
+    (let ((clutch-connection-alist
+           (mapcar (lambda (name)
+                     (list name :backend 'sqlite :database (expand-file-name name dir)))
+                   '("sales" "stock")))
+          sales stock)
+      (unwind-protect
+          (save-window-excursion
+            (clutch-test--with-minibuffer-answers '("sales" "stock" "sales")
+              (call-interactively #'clutch-repl)
+              (setq sales (current-buffer))
+              (let ((conn clutch-connection))
+                (insert "SELECT")
+                (clutch-repl-send-input)
+                (call-interactively #'clutch-repl)
+                (setq stock (current-buffer))
+                (should (equal (buffer-string) "db> "))
+                (should-not (eq conn clutch-connection))
+                (call-interactively #'clutch-repl)
+                (should (eq sales (current-buffer)))
+                (should (eq conn clutch-connection))
+                (should (equal clutch-repl--pending-input "SELECT")))))
+        (dolist (buf (delq nil (list sales stock)))
+          (kill-buffer buf))))))
 
 (ert-deftest clutch-test-repl-input-sender-statement-boundary ()
-  "REPL input sender should accumulate partial SQL and execute complete SQL."
+  "Return completes first, continues an unfinished line, then sends SQL."
   (with-temp-buffer
-    (let ((clutch-repl--pending-input "")
-          output)
-      (cl-letf (((symbol-function 'clutch-repl--output)
-                 (lambda (text) (push text output)))
-                ((symbol-function 'clutch-repl--execute-and-print)
-                 (lambda (_sql) (error "Should not execute"))))
-        (clutch-repl--input-sender nil "SELECT 1")
-        (should (equal clutch-repl--pending-input "SELECT 1"))
-        (should (equal (substring-no-properties (car output)) "    -> "))
-        (should (eq (clutch-test-console--face-at-match "    -> " (car output))
-                    'minibuffer-prompt)))))
-  (with-temp-buffer
-    (let ((clutch-repl--pending-input "SELECT")
-          sent)
+    (clutch-repl-mode)
+    (insert (clutch-repl--prompt) "SELEC id")
+    (search-backward " id")
+    (let (sent)
       (cl-letf (((symbol-function 'clutch-repl--execute-and-print)
-                 (lambda (sql) (setq sent sql)))
-                ((symbol-function 'clutch-repl--output)
-                 (lambda (_text) (error "Should not output continuation"))))
-        (clutch-repl--input-sender nil " 1;")
-        (should (equal sent "SELECT\n 1;"))
+                 (lambda (sql) (setq sent sql))))
+        (let ((minor-mode-overriding-map-alist
+               (list (cons t (define-keymap "RET" #'completion-at-point)))))
+          (clutch-test--type-keys "<return>"))
+        (should (equal (buffer-string) "db> SELECT id"))
+        (goto-char (point-max))
+        (clutch-test--type-keys "<return>")
+        (should (process-live-p (get-buffer-process (current-buffer))))
+        (should-not sent)
+        (should (equal clutch-repl--pending-input "SELECT id"))
+        (should (eq (clutch-test-console--face-at-match "    -> " (buffer-string))
+                    'minibuffer-prompt))
+        (insert "FROM orders;")
+        (clutch-test--type-keys "<return>")
+        (should (equal sent "SELECT id\nFROM orders;"))
         (should (equal clutch-repl--pending-input ""))))))
 
 (ert-deftest clutch-test-repl-execute-and-print-not-connected ()

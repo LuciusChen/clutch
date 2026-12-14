@@ -236,7 +236,7 @@ To enable `clutch-mode` automatically for `.sql` files (`.mysql` files already d
 (add-to-list 'auto-mode-alist '("\\.sql\\'" . clutch-mode))
 ```
 
-In regular `.sql` or REPL buffers, `C-c C-e` opens the full connection picker; picking the same connection reconnects the session (keeping commit mode and results), while picking another connects just that buffer. Inside a dedicated query console, `C-c C-e` reconnects that console's own connection directly; use `M-x clutch-query-console` to switch to a different connection.
+In a regular `.sql` buffer, `C-c C-e` opens the connection picker. Picking the same connection reconnects the session and keeps its commit mode and results. Picking another connects just that buffer. In a dedicated query console or REPL, `C-c C-e` reconnects its own connection. Use `M-x clutch-query-console` or `M-x clutch-repl` to choose another connection.
 
 For troubleshooting, enable `M-x clutch-debug-mode`, reproduce the issue, and inspect `*clutch-debug*` (shows redacted trace events, generated internal SQL, and JDBC stderr/stack traces when available).
 

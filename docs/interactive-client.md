@@ -320,12 +320,13 @@ Confirmation previews show readable SQL literals, while execution uses parameter
 ## REPL Mode
 
 ```text
-M-x clutch-repl        ;; Open *clutch REPL*
-C-c C-e                ;; Connect
+M-x clutch-repl        ;; Choose a connection, e.g. sales
 db> SELECT * FROM users;
 ```
 
-Statements execute automatically on `;` (multi-line input shows `->`), and `SELECT` results open in the Result Browser. The REPL binds `C-c C-e`, `C-c C-m`, `C-c C-u`, `C-c C-a`, `C-c C-j`, `C-c C-d`, `C-c C-o`, and `C-c C-l`.
+Each connection has its own REPL, such as `*clutch REPL: sales*`. Choose it again to resume your session and unfinished input. `C-c C-e` reconnects that REPL.
+
+With a completion selected, `RET` accepts it. Otherwise `RET` sends the line. End a statement with `;` to execute it or continue at the `->` prompt. `SELECT` results open in the Result Browser.
 
 Extra `M-x` commands: `clutch-describe-refresh`, `clutch-object-show-ddl-or-source`, `clutch-describe-dwim`, `clutch-act-dwim`, `clutch-result-copy-pending-sql`, `clutch-result-save-pending-sql`, and `clutch-copy-context-for-agent`.
 

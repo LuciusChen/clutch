@@ -99,8 +99,7 @@ not flash.  The flash uses `pulse', so `pulse-flag' and
 ;;;; Query console
 
 (defvar-local clutch--console-name nil
-  "Display name if this buffer is a query console, nil otherwise.
-Set by `clutch-query-console'; used for buffer display and persistence.")
+  "Connection name of a dedicated query console or REPL.")
 
 (defvar-local clutch--console-storage-name nil
   "Stable storage identity for this query console, or nil.
@@ -148,25 +147,27 @@ MODE-LINE-NAME is the base name shown while the buffer is idle."
                         clutch--connection-params)
                        storage-name)))))
 
-(defun clutch--find-console-buffer (name &optional storage-name)
-  "Return the live console buffer for NAME or STORAGE-NAME, or nil."
-  (or (and storage-name
-           (cl-find-if
-            (lambda (buf)
-              (with-current-buffer buf
-                (and (clutch--query-buffer-p)
-                     (clutch--console-buffer-storage-match-p
-                      storage-name))))
-            (buffer-list)))
-      (cl-find-if
-       (lambda (buf)
-         (with-current-buffer buf
-           (and (clutch--query-buffer-p)
-                (equal clutch--console-name name)
-                (or (not storage-name)
-                    (and (not clutch--console-storage-name)
-                         (not clutch--connection-params))))))
-       (buffer-list))))
+(defun clutch--find-console-buffer (name &optional storage-name repl-target)
+  "Find a SQL console by STORAGE-NAME or a REPL by NAME and REPL-TARGET.
+A name-only SQL match comes last, after any matching storage identity."
+  (cl-loop with by-name
+           for buf in (buffer-list)
+           do (with-current-buffer buf
+                (cond
+                 (repl-target
+                  (when (and (derived-mode-p 'clutch-repl-mode)
+                             (equal clutch--console-name name)
+                             (equal clutch--session-target repl-target))
+                    (cl-return buf)))
+                 ((clutch--query-buffer-p)
+                  (when (clutch--console-buffer-storage-match-p storage-name)
+                    (cl-return buf))
+                  (when (and (not by-name) (equal clutch--console-name name)
+                             (or (not storage-name)
+                                 (not (or clutch--console-storage-name
+                                          clutch--connection-params))))
+                    (setq by-name buf)))))
+           finally return by-name))
 
 (defun clutch--query-console-major-mode (params)
   "Return the major mode function for query console PARAMS."
@@ -214,7 +215,8 @@ MODE-LINE-NAME is the base name shown while the buffer is idle."
 Run from `kill-emacs-hook' to persist consoles on Emacs exit."
   (dolist (buf (buffer-list))
     (with-current-buffer buf
-      (clutch--save-console))))
+      (when (clutch--query-buffer-p)
+        (clutch--save-console)))))
 
 (defun clutch--console-window-for (buf)
   "Return the best window to display BUF.
@@ -244,21 +246,22 @@ console window; (3) nil, meaning use the selected window."
               (if port (format ":%s" port) "")
               (if database (format "/%s" database) "")))))
 
-(defun clutch--ad-hoc-console-target ()
-  "Return an ad hoc query console target for manually entered params."
-  (let ((params (clutch--read-manual-connection-params t)))
-    (list :name (clutch--ad-hoc-console-name params)
-          :params params
-          :ad-hoc t)))
+(defun clutch--resolve-console-target (target)
+  "Return (NAME PARAMS AD-HOC) for a saved name or temporary TARGET."
+  (if (stringp target)
+      (list target (or (clutch--saved-connection-params target)
+                       (user-error "No saved connection named %s" target)) nil)
+    (list (plist-get target :name) (plist-get target :params) t)))
 
-(defun clutch--query-console-targets ()
-  "Return `(DISPLAY . TARGET)' entries for saved and open consoles."
+(defun clutch--query-console-targets (&optional repl)
+  "Return saved connections and open consoles, or open REPLs when REPL."
   (let (matched-buffers)
     (append
      (cl-loop for (name . _) in clutch-connection-alist
-              for params = (clutch--saved-connection-params name)
-              for storage = (clutch--console-persistence-name name params)
-              for buffer = (clutch--find-console-buffer name storage)
+              for buffer = (unless repl
+                             (clutch--find-console-buffer
+                              name (clutch--console-persistence-name
+                                    name (clutch--saved-connection-params name))))
               do (when buffer
                    (push buffer matched-buffers))
               collect (cons name name))
@@ -266,7 +269,10 @@ console window; (3) nil, meaning use the selected window."
               for target =
               (unless (memq buffer matched-buffers)
                 (with-current-buffer buffer
-                  (when (and (clutch--query-buffer-p)
+                  (when (and (if repl
+                                 (and (derived-mode-p 'clutch-repl-mode)
+                                      clutch--console-ad-hoc-params)
+                               (clutch--query-buffer-p))
                              clutch--console-name
                              clutch--connection-params)
                     ;; Its own parameters follow the session; the ones it
@@ -274,19 +280,21 @@ console window; (3) nil, meaning use the selected window."
                     (cons (buffer-name buffer)
                           (list :name clutch--console-name
                                 :params (or clutch--console-ad-hoc-params
-                                            clutch--connection-params)
-                                :ad-hoc t)))))
+                                            clutch--connection-params))))))
               when target collect target))))
 
-(defun clutch--read-query-console-target ()
-  "Read an open, saved, or new ad hoc query console target."
-  (let* ((targets (clutch--query-console-targets))
+(defun clutch--read-query-console-target (&optional repl)
+  "Read a connection target for a query console or, when REPL, a REPL."
+  (let* ((targets (clutch--query-console-targets repl))
          (names (mapcar #'car targets))
          (choice (if names
-                     (clutch--read-saved-connection-choice "Console: " names)
+                     (clutch--read-saved-connection-choice
+                      (if repl "REPL: " "Console: ") names)
                    ""))
          (target (cdr (assoc choice targets))))
-    (or target (clutch--ad-hoc-console-target))))
+    (or target
+        (let ((params (clutch--read-manual-connection-params t)))
+          (list :name (clutch--ad-hoc-console-name params) :params params)))))
 
 (defun clutch--console-yank-cleanup ()
   "Clean whitespace in the just-pasted region of a query console.
@@ -301,15 +309,15 @@ buffer is a query console, and the last command was a yank variant."
         (whitespace-cleanup-region beg end)))))
 
 (defun clutch--open-query-console
-    (name params &optional ad-hoc-params source-default-directory)
+    (name params &optional ad-hoc source-default-directory)
   "Open or switch to query console NAME using PARAMS.
-AD-HOC-PARAMS, when non-nil, are stored for console-local reconnects.
+When AD-HOC, store PARAMS for console-local reconnects.
 SOURCE-DEFAULT-DIRECTORY is the buffer directory that initiated the command.
 A console whose connection was lost reconnects with its own parameters,
 as the automatic reconnect does, rather than with PARAMS."
   (let* ((params (clutch--prepare-connection-origin-params
                   params source-default-directory))
-         (ad-hoc-params (and ad-hoc-params params))
+         (ad-hoc-params (and ad-hoc params))
          (storage-name (clutch--console-persistence-name name params))
          (existing (clutch--find-console-buffer name storage-name))
          (existing-conn (and existing
@@ -378,7 +386,7 @@ as the automatic reconnect does, rather than with PARAMS."
   (let ((params (list :backend 'sqlite
                       :database (clutch--normalize-sqlite-database-file file))))
     (clutch--open-query-console
-     (clutch--ad-hoc-console-name params) params params default-directory)))
+     (clutch--ad-hoc-console-name params) params t default-directory)))
 
 ;;;###autoload (autoload 'clutch-query-console "clutch" nil t)
 (defun clutch-query-console (target)
@@ -390,16 +398,8 @@ existing buffer.
 When called from outside a clutch buffer, reuses any visible clutch
 window rather than replacing the current window."
   (interactive (list (clutch--read-query-console-target)))
-  (let ((source-default-directory default-directory))
-    (if (stringp target)
-        (let ((params (or (clutch--saved-connection-params target)
-                          (user-error "No saved connection named %s" target))))
-          (clutch--open-query-console
-           target params nil source-default-directory))
-      (let ((name (plist-get target :name))
-            (params (plist-get target :params)))
-        (clutch--open-query-console
-         name params params source-default-directory)))))
+  (pcase-let ((`(,name ,params ,ad-hoc) (clutch--resolve-console-target target)))
+    (clutch--open-query-console name params ad-hoc default-directory)))
 
 (defconst clutch--row-identity-hidden-prefix "clutch__rid_"
   "Prefix used for hidden row identity result columns.")
@@ -2157,8 +2157,8 @@ to execute or \\[clutch-indirect-abort] to abort."
 (defvar clutch-repl-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map comint-mode-map)
+    ;; Let Emacs translate <return> to RET so completion maps get it first.
     (define-key map (kbd "RET") #'clutch-repl-send-input)
-    (define-key map (kbd "<return>") #'clutch-repl-send-input)
     (define-key map (kbd "C-c C-e") #'clutch-connect)
     (clutch--install-transaction-keybindings map)
     (define-key map (kbd "C-c C-j") #'clutch-jump)
@@ -2412,16 +2412,26 @@ Accumulates input until a statement terminator ends it, then executes."
 
 ;;;###autoload (autoload 'clutch-repl "clutch" nil t)
 (defun clutch-repl ()
-  "Start a database REPL buffer."
+  "Choose a connection and open or resume its dedicated REPL."
   (interactive)
-  (let* ((buf-name "*clutch REPL*")
-         (buf (get-buffer-create buf-name)))
-    (unless (comint-check-proc buf)
-      (with-current-buffer buf
-        (unless (derived-mode-p 'clutch-repl-mode)
-          (clutch-repl-mode))
-        (clutch-repl--ensure-process)
-        (clutch-repl--output (clutch-repl--prompt))))
+  (pcase-let* ((`(,name ,raw ,ad-hoc)
+                (clutch--resolve-console-target (clutch--read-query-console-target t)))
+               (params (clutch-prepare-connection-params raw default-directory))
+               (target (clutch--connection-target params))
+               (buf (clutch--find-console-buffer name nil target)))
+    (if buf
+        (with-current-buffer buf
+          (unless (clutch--connection-alive-p clutch-connection)
+            (if clutch-connection (clutch--try-reconnect) (clutch-connect))))
+      (let ((conn (clutch-open-connection params)))
+        (setq buf (generate-new-buffer (format "*clutch REPL: %s*" name)))
+        (with-current-buffer buf
+          (clutch-repl-mode)
+          (setq-local clutch--console-name name
+                      clutch--console-ad-hoc-params (and ad-hoc params)
+                      clutch--session-target target)
+          (clutch--activate-current-buffer-connection conn params)
+          (clutch-repl--output (clutch-repl--prompt)))))
     (pop-to-buffer buf '((display-buffer-at-bottom)))))
 
 ;;;; Query editing major mode
