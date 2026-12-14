@@ -2536,104 +2536,28 @@ distinct connection keeps its state."
             (when (buffer-live-p console) (kill-buffer console))))))))
 
 (ert-deftest clutch-test-refresh-schema-status-ui-matches-connection-identity ()
-  "Schema status refresh should update only buffers attached to the same object."
-  (let ((conn (list 'same-fields))
-        (equal-but-distinct-conn (list 'same-fields))
-        (target (generate-new-buffer " *clutch-schema-status-target*"))
-        (other (generate-new-buffer " *clutch-schema-status-other*"))
-        (describe (generate-new-buffer " *clutch-schema-status-describe*"))
+  "Only the attached console updates.  A status change never reloads views."
+  (let ((conn (make-clutch-test-conn))
+        (other-conn (make-clutch-test-conn))
         (clutch--schema-status-cache (make-hash-table :test 'eq))
         reverted)
-    (unwind-protect
-        (progn
-          (with-current-buffer target
+    (should (equal conn other-conn))
+    (should-not (eq conn other-conn))
+    (with-temp-buffer
+      (setq-local clutch-connection conn clutch--query-buffer-local-p t
+                  clutch--console-name "target")
+      (with-temp-buffer
+        (setq-local clutch-connection other-conn clutch--query-buffer-local-p t
+                    clutch--console-name "other")
+        (let ((name (buffer-name)))
+          (with-temp-buffer
             (setq-local clutch-connection conn
-                        clutch--query-buffer-local-p t
-                        clutch--console-name "target"))
-          (with-current-buffer other
-            (setq-local clutch-connection equal-but-distinct-conn
-                        clutch--query-buffer-local-p t
-                        clutch--console-name "other"))
-          (with-current-buffer describe
-            (setq-local clutch-connection conn
-                        revert-buffer-function
-                        (lambda (ignore-auto noconfirm)
-                          (setq reverted (list ignore-auto noconfirm)))))
-          (puthash conn '(:state ready :tables 7) clutch--schema-status-cache)
-          (should (equal conn equal-but-distinct-conn))
-          (should-not (eq conn equal-but-distinct-conn))
-          (cl-letf (((symbol-function 'clutch--refresh-connection-render-state)
-                     #'ignore)
-                    ((symbol-function 'clutch--update-mode-line) #'ignore))
-            (clutch--refresh-schema-status-ui conn))
-          (should (equal (buffer-name target) "*clutch: target* [schema 7t]"))
-          (should (equal (buffer-name other) " *clutch-schema-status-other*"))
-          (should (equal reverted '(t t))))
-      (when (buffer-live-p target) (kill-buffer target))
-      (when (buffer-live-p other) (kill-buffer other))
-      (when (buffer-live-p describe) (kill-buffer describe)))))
-
-(ert-deftest clutch-test-refresh-schema-status-ui-skips-inherited-default-revert ()
-  "Schema status refresh should not revert an unrelated attached buffer."
-  (clutch-test--with-sqlite-connection conn
-    (let ((attached (generate-new-buffer " *clutch-schema-status-attached*"))
-          (original-default (default-value 'revert-buffer-function))
-          default-reverted)
-      (unwind-protect
-          (progn
-            (set-default 'revert-buffer-function
-                         (lambda (&rest _args)
-                           (setq default-reverted t)))
-            (with-current-buffer attached
-              (kill-local-variable 'revert-buffer-function)
-              (setq-local clutch-connection conn)
-              (should-not (local-variable-p 'revert-buffer-function)))
-            (clutch--refresh-schema-status-ui conn)
-            (should-not default-reverted))
-        (set-default 'revert-buffer-function original-default)
-        (when (buffer-live-p attached)
-          (kill-buffer attached))))))
-
-(ert-deftest clutch-test-schema-status-ui-failure-does-not-stop-the-refresh ()
-  "A buffer that cannot refresh itself should not stop a schema refresh.
-A stale Record buffer signals when it is reverted.  That error used to leave
-the status hook, and the refresh was never queued, with the state still
-`refreshing'."
-  (clutch-test--with-sqlite-connection conn
-    (let ((stale (generate-new-buffer " *clutch-stale-record*"))
-          (healthy (generate-new-buffer " *clutch-healthy-attached*"))
-          (er (generate-new-buffer " *clutch-status-er*"))
-          (clutch--schema-status-cache (make-hash-table :test 'eq))
-          (clutch--schema-refresh-tickets (make-hash-table :test 'eq))
-          er-reverted healthy-reverted
-          queued)
-      (unwind-protect
-          (progn
-            (with-current-buffer stale
-              (setq-local clutch-connection conn
-                          revert-buffer-function
-                          (lambda (&rest _args)
-                            (user-error "Row 58 no longer exists"))))
-            (with-current-buffer healthy
-              (setq-local clutch-connection conn
-                          revert-buffer-function
-                          (lambda (&rest _args)
-                            (setq healthy-reverted t))))
-            (with-current-buffer er
-              (clutch-er-mode)
-              (setq-local clutch-connection conn
-                          revert-buffer-function
-                          (lambda (&rest _) (setq er-reverted t))))
-            (cl-letf (((symbol-function 'message) #'ignore)
-                      ((symbol-function 'clutch-db-refresh-schema-async)
-                       (lambda (&rest _args) (setq queued t))))
-              (should (clutch--refresh-schema-cache-async conn)))
-            (should queued)
-            (should healthy-reverted)
-            (should-not er-reverted))
-        (kill-buffer stale)
-        (kill-buffer healthy)
-        (kill-buffer er)))))
+                        revert-buffer-function (lambda (&rest _) (setq reverted t)))
+            (clutch--set-schema-status conn 'ready 7)
+            (should (eq (plist-get clutch--connection-render-state :schema-state) 'ready)))
+          (should (equal (buffer-name) name))))
+      (should (equal (buffer-name) "*clutch: target* [schema 7t]")))
+    (should-not reverted)))
 
 (ert-deftest clutch-test-kill-buffer-ends-the-session-only-from-its-owner ()
   "Killing a buffer should end its session only when the buffer owns it.

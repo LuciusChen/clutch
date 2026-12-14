@@ -826,10 +826,9 @@ table and column comments and an index."
                                :nullable nil :comment "login email"
                                :foreign-key '(:ref-table "orgs"
                                               :ref-column "id"))))))
-              ((symbol-function 'clutch--object-related-entries)
-               (lambda (_conn entry type)
-                 (when (and (string= (plist-get entry :name) "users")
-                            (string= type "INDEX"))
+              ((symbol-function 'clutch-db-table-objects)
+               (lambda (_conn table category)
+                 (when (and (string= table "users") (eq category 'indexes))
                    (list (list :name "users_email_idx" :type "INDEX"
                                :target-table "users" :unique t))))))
       (clutch-copy-context-for-agent)

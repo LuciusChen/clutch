@@ -1444,8 +1444,7 @@ Without ENTRY, use the table at point or ask for one."
   (interactive)
   (let* ((context (clutch--command-connection-context))
          (entry (or entry
-                    (clutch--resolve-object-entry "ER diagram for table: "
-                                                  t '("TABLE"))))
+                    (clutch--resolve-object-entry "ER diagram for table: " '("TABLE"))))
          (conn (or clutch-connection
                    (plist-get context :connection)
                    (user-error "No active connection")))

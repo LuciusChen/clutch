@@ -28,7 +28,10 @@ background object discovery starts."
   :type 'number
   :group 'clutch)
 
-(defcustom clutch-primary-object-types '("TABLE" "VIEW" "SYNONYM" "COLLECTION" "KEY")
+(defconst clutch--table-like-types '("TABLE" "VIEW" "SYNONYM" "COLLECTION" "KEY")
+  "Object types that can be browsed as rows.")
+
+(defcustom clutch-primary-object-types (copy-sequence clutch--table-like-types)
   "Object types preferred by clutch's primary object entrypoint.
 When nil, the primary entrypoint includes all schema object types."
   :type '(repeat string)
@@ -104,8 +107,7 @@ When ALLOWED-TYPES is nil, return ENTRIES unchanged."
   "Metadata categories loaded into clutch object pickers.")
 
 (defconst clutch--object-type-order
-  '("TABLE" "VIEW" "SYNONYM" "COLLECTION" "KEY" "INDEX" "SEQUENCE"
-    "PROCEDURE" "FUNCTION" "TRIGGER")
+  (append clutch--table-like-types (mapcar #'cdr clutch--object-category-types))
   "Display order for grouped clutch object completion candidates.")
 
 (defvar clutch--object-affixation-metadata-limit 64
@@ -137,11 +139,10 @@ exact resolver under the internal `:clutch-resolver' key.")
 
 (defun clutch--object-entry-key (entry)
   "Return a stable identity key for object ENTRY."
-  (or (plist-get entry :identity)
-      (list (or (plist-get entry :name) "")
-            (or (plist-get entry :type) "")
-            (or (plist-get entry :schema) "")
-            (or (plist-get entry :source-schema) ""))))
+  (list (plist-get entry :name) (plist-get entry :type)
+        (plist-get entry :schema) (plist-get entry :source-schema)
+        (plist-get entry :catalog) (plist-get entry :target-table)
+        (plist-get entry :identity)))
 
 (defun clutch--merge-object-entries (&rest entry-lists)
   "Merge ENTRY-LISTS by stable object identity."
@@ -175,36 +176,20 @@ exact resolver under the internal `:clutch-resolver' key.")
                      (memq category loaded))
                    clutch--object-categories))))
 
-(defun clutch--filter-object-entries-by-type (entries type)
-  "Return ENTRIES filtered to normalized object TYPE."
-  (seq-filter
-   (lambda (entry)
-     (equal (clutch--normalize-object-type (plist-get entry :type))
-            (clutch--normalize-object-type type)))
-   entries))
-
-(defun clutch--object-cache-type-entries (conn type)
-  "Return cached object entries for CONN filtered to TYPE, or nil."
-  (when-let* ((entries (clutch--object-cache-entries conn)))
-    (clutch--filter-object-entries-by-type entries type)))
-
 (defun clutch--store-object-cache (conn entries)
-  "Store object ENTRIES for CONN and return ENTRIES."
-  (clutch--cache-table-entry-comments conn entries)
+  "Store all non-table category ENTRIES for CONN and return them."
   (puthash conn
            (list :entries entries
                  :loaded-categories (copy-sequence clutch--object-categories))
            clutch--object-cache)
   entries)
 
-(defun clutch--store-object-cache-type-entries (conn type entries)
-  "Store per-type object ENTRIES for CONN and TYPE, returning ENTRIES."
+(defun clutch--store-object-category (conn category entries)
+  "Replace CATEGORY in CONN's object cache with ENTRIES and return them."
   (let* ((cache (gethash conn clutch--object-cache))
          (loaded (copy-sequence (plist-get cache :loaded-categories)))
-         (type (clutch--normalize-object-type type))
-         (category (clutch--object-type-category type)))
-    (when category
-      (cl-pushnew category loaded))
+         (type (clutch--object-category-type category)))
+    (cl-pushnew category loaded)
     (puthash conn
              (list :entries (clutch--merge-object-entries
                              (cl-remove type (plist-get cache :entries)
@@ -219,8 +204,7 @@ exact resolver under the internal `:clutch-resolver' key.")
 
 (defun clutch--table-like-entry-p (entry)
   "Return non-nil when ENTRY can be browsed as rows."
-  (member (upcase (or (plist-get entry :type) ""))
-          '("TABLE" "VIEW" "SYNONYM" "COLLECTION" "KEY")))
+  (clutch--object-type-allowed-p entry clutch--table-like-types))
 
 (defun clutch--table-entry-p (entry)
   "Return non-nil when ENTRY is a table, which can have foreign keys."
@@ -258,11 +242,6 @@ exact resolver under the internal `:clutch-resolver' key.")
 (defun clutch--object-category-type (category)
   "Return the normalized object TYPE string for CATEGORY."
   (alist-get category clutch--object-category-types))
-
-(defun clutch--object-type-category (type)
-  "Return the object category whose entries have TYPE, or nil."
-  (car (rassoc (clutch--normalize-object-type type)
-               clutch--object-category-types)))
 
 (defun clutch--cancel-object-warmup (conn)
   "Cancel any pending object warmup timer for CONN."
@@ -304,15 +283,15 @@ CATEGORY, WHAT, and CONN describe the stale work item."
    conn "stale-drop" category
    (format "Ignored stale %s warmup %s" category what)))
 
-(defun clutch--object-warmup-success (conn generation category type entries)
-  "Handle successful warmup ENTRIES of TYPE for CATEGORY on CONN.
+(defun clutch--object-warmup-success (conn generation category entries)
+  "Handle successful warmup ENTRIES for CATEGORY on CONN.
 GENERATION rejects stale work."
   (if (clutch--object-warmup-current-p conn generation)
       (progn
         (clutch--object-warmup-debug-event
          conn "success" category
          (format "Loaded %d %s entries" (length entries) category))
-        (clutch--store-object-cache-type-entries conn type entries)
+        (clutch--store-object-category conn category entries)
         (clutch--schedule-object-warmup conn))
     (clutch--object-warmup-stale-debug-event conn category "result")))
 
@@ -325,8 +304,7 @@ GENERATION rejects stale work."
         ;; Mark the failed category attempted so a permanent permission or
         ;; capability error cannot starve every category behind it.  Schema
         ;; invalidation clears the cache and permits a later retry.
-        (clutch--store-object-cache-type-entries
-         conn (clutch--object-category-type category) nil)
+        (clutch--store-object-category conn category nil)
         (clutch--schedule-object-warmup conn))
     (clutch--object-warmup-stale-debug-event conn category "error")))
 
@@ -352,14 +330,14 @@ GENERATION rejects stale work."
           (remhash conn clutch--object-warmup-timers)
           (when (clutch--object-warmup-current-p conn generation)
             (condition-case err
-                (if (clutch-db-in-use-p conn)
+                (if (or (clutch-db-in-use-p conn)
+                        (memq next (clutch--object-cache-loaded-categories conn)))
                     (clutch--schedule-object-warmup conn)
-                  (let ((type (clutch--object-category-type next)))
+                  (let ((done (lambda (entries)
+                                (clutch--object-warmup-success
+                                 conn generation next entries))))
                     (if (clutch-db-list-objects-async
-                         conn next
-                         (lambda (entries)
-                           (clutch--object-warmup-success
-                            conn generation next type entries))
+                         conn next done
                          (lambda (message)
                            (clutch--object-warmup-error
                             conn generation next message)))
@@ -367,16 +345,14 @@ GENERATION rejects stale work."
                          conn "submit" next
                          (format "Queued background object warmup for %s"
                                  next))
-                      (clutch--object-type-entries conn type)
-                      (clutch--schedule-object-warmup conn))))
+                      (funcall done (clutch-db-list-objects conn next)))))
               (clutch-db-error err
                (clutch--remember-recoverable-metadata-warning
                 conn "object-warmup" err (list :object-category next))
                (clutch--warn-completion-metadata-error-once
                 (clutch-db--error-message err))
                (when (clutch-db-live-p conn)
-                 (clutch--store-object-cache-type-entries
-                  conn (clutch--object-category-type next) nil)
+                 (clutch--store-object-category conn next nil)
                  (clutch--schedule-object-warmup conn)))))))
        clutch--object-warmup-timers)))))
 
@@ -394,53 +370,16 @@ GENERATION rejects stale work."
           #'clutch--handle-schema-cache-updated)
 
 (defun clutch--warmed-object-entries (conn)
-  "Return the object entries warmed so far for CONN and schedule the rest.
-Unlike `clutch--partial-object-entries' this never lists the schema."
+  "Return the object categories warmed so far for CONN and schedule the rest."
   (unless (clutch--object-cache-complete-p conn)
     (clutch--schedule-object-warmup conn))
   (clutch--object-cache-entries conn))
 
-(defun clutch--partial-object-entries (conn)
-  "Return a fast object snapshot for CONN.
-Includes browseable objects immediately and any already-warmed categories."
-  (let ((entries
-         (clutch--merge-object-entries
-          (clutch--browseable-object-entries conn)
-          (clutch--object-cache-entries conn))))
-    (unless (clutch--object-cache-complete-p conn)
-      (clutch--schedule-object-warmup conn))
-    entries))
-
-(defun clutch--object-entries (conn &optional refresh)
-  "Return cached object entries for CONN.
-When REFRESH is non-nil, bypass any cached discovery snapshot."
-  (if refresh
-      (clutch--store-object-cache
-       conn
-       (apply
-        #'clutch--merge-object-entries
-        (append
-         (list (clutch--browseable-object-entries conn t))
-         (mapcar (lambda (category)
-                   (clutch-db-list-objects conn category))
-                 clutch--object-categories))))
-    (clutch--partial-object-entries conn)))
-
-(defun clutch--object-type-entries (conn type &optional refresh)
-  "Return object entries for CONN filtered to TYPE.
-When REFRESH is non-nil, bypass any cached per-type entries."
-  (let ((type (clutch--normalize-object-type type)))
-    (or (and (not refresh)
-             (clutch--object-cache-type-entries conn type))
-        (clutch--store-object-cache-type-entries
-         conn type
-         (pcase type
-           ((or "TABLE" "VIEW" "SYNONYM" "COLLECTION" "KEY")
-            (clutch--filter-object-entries-by-type
-             (clutch--browseable-object-entries conn refresh)
-             type))
-           (_ (when-let* ((category (clutch--object-type-category type)))
-                (clutch-db-list-objects conn category))))))))
+(defun clutch--object-entries (conn &optional table-like-only)
+  "List objects on CONN, adding warmed categories unless TABLE-LIKE-ONLY."
+  (let ((tables (clutch--browseable-object-entries conn)))
+    (if table-like-only tables
+      (clutch--merge-object-entries tables (clutch--warmed-object-entries conn)))))
 
 (defun clutch--object-entry-display-detail (entry duplicate-counts)
   "Return optional disambiguation detail for ENTRY.
@@ -452,23 +391,17 @@ DUPLICATE-COUNTS maps object names to the number of visible entries."
     (when (> (gethash name duplicate-counts 0) 1)
       (cond
        ((not (or (string-empty-p schema) (string= schema source))) schema)
+       ((plist-get entry :target-table))
        ((and identity (not (string-empty-p identity))) identity)
        ((not (string-empty-p schema)) schema)))))
 
 (defun clutch--object-entry-candidate (entry duplicate-counts)
   "Return a completion candidate string for ENTRY.
 DUPLICATE-COUNTS maps object names to the number of visible entries."
-  (let* ((name (or (plist-get entry :name) ""))
-         (count (gethash name duplicate-counts 0)))
-    (if (> count 1)
-        (concat name
-                (propertize
-                 (format "\t%s\t%s\t%s\t%s"
-                         (clutch--object-entry-label entry)
-                         (or (plist-get entry :schema) "")
-                         (or (plist-get entry :source-schema) "")
-                         (or (plist-get entry :identity) ""))
-                 'invisible t))
+  (let ((name (or (plist-get entry :name) "")))
+    (if (> (gethash name duplicate-counts 0) 1)
+        (concat name (propertize (format "\t%S" (clutch--object-entry-key entry))
+                                 'invisible t))
       name)))
 
 (defun clutch--object-entry-annotation (entry duplicate-counts &optional width)
@@ -603,59 +536,55 @@ SELECTION-ONLY suppresses object actions when selecting on another connection."
   "Return non-nil when ENTRY comes from PUBLIC source schema."
   (string= "public" (downcase (or (plist-get entry :source-schema) ""))))
 
-(defun clutch--preferred-object-match (matches &optional table-like-only)
-  "Return the preferred entry from MATCHES, or nil when still ambiguous.
-When TABLE-LIKE-ONLY is non-nil, only consider table-like matches."
-  (let* ((candidates (if table-like-only
-                         (seq-filter #'clutch--table-like-entry-p matches)
-                       matches))
-         (non-public (seq-remove #'clutch--public-source-entry-p candidates))
+(defun clutch--preferred-object-match (matches)
+  "Return the preferred entry from MATCHES, or nil when still ambiguous."
+  (let* ((non-public (seq-remove #'clutch--public-source-entry-p matches))
          (preferred (seq-remove #'clutch--synonym-entry-p non-public)))
     (cond
      ((= (length preferred) 1) (car preferred))
      ((= (length non-public) 1) (car non-public))
-     ((= (length candidates) 1) (car candidates))
+     ((= (length matches) 1) (car matches))
      (t nil))))
 
-(defun clutch--object-matches-by-name (conn name &optional table-like-only)
-  "Return object entries on CONN whose name matches NAME.
-TABLE-LIKE-ONLY restricts matches to table-like entries.  On a backend that
-searches by name, table-like matches come from the prefix search and, unless
-TABLE-LIKE-ONLY, the other types from the warmed categories, so resolving an
-object never lists the schema there."
-  (let ((entries
-         (cond
-          ((clutch-db-object-name-search-p conn)
-           (clutch--merge-object-entries
-            (clutch-db-search-table-entries conn name)
-            (unless table-like-only (clutch--warmed-object-entries conn))))
-          (table-like-only (clutch--browseable-object-entries conn))
-          (t (clutch--object-entries conn)))))
-    (seq-filter
-     (lambda (entry)
-       (and (or (not table-like-only)
-                (clutch--table-like-entry-p entry))
-            (string= (downcase name)
-                     (downcase (or (plist-get entry :name) "")))))
-     entries)))
+(defun clutch--object-lookup (conn name table-like-only)
+  "Return :matches for NAME on CONN and :entries when a full list was read.
+On name-search backends a prefix search supplies the matches without
+listing the schema.  TABLE-LIKE-ONLY omits warmed object categories."
+  (let* ((search (clutch-db-object-name-search-p conn))
+         (entries (if search
+                      (clutch--merge-object-entries
+                       (clutch-db-search-table-entries conn name)
+                       (unless table-like-only (clutch--warmed-object-entries conn)))
+                    (clutch--object-entries conn table-like-only)))
+         (key (downcase name))
+         (matches (seq-filter
+                   (lambda (entry)
+                     (and (or (not table-like-only) (clutch--table-like-entry-p entry))
+                          (string= key (downcase (or (plist-get entry :name) "")))))
+                   entries)))
+    (if search (list :matches matches)
+      (list :matches matches :entries entries))))
 
 (defun clutch--object-name-at-point ()
   "Return the object name to look up, or nil to offer the picker."
   (if (and (derived-mode-p 'clutch-mode) clutch-connection
-           (eq (clutch-db-backend-key clutch-connection) 'sqlite))
+           (memq (clutch-db-backend-key clutch-connection) '(sqlite pg mysql)))
       (clutch--sql-source-table-at-point t)
     (thing-at-point 'symbol t)))
 
-(defun clutch--object-name-matches (name &optional table-like-only required)
-  "Find objects matching NAME, respecting TABLE-LIKE-ONLY.
-When REQUIRED, report a missing qualified SQLite table."
+(defun clutch--object-lookup-at-point (name &optional table-like-only required)
+  "Look up NAME at point, respecting TABLE-LIKE-ONLY.
+When REQUIRED, report a missing qualified table."
   (when-let* (name (conn clutch-connection) ((clutch-db-live-p conn)))
-    (if (eq (clutch-db-backend-key conn) 'sqlite)
-        (if-let* ((entry (clutch-db-find-table-entry conn name)))
-            (list entry)
-          (when (and required (clutch-db-sql-table-schema name))
-            (user-error "No such table: %s" name)))
-      (clutch--object-matches-by-name conn name table-like-only))))
+    (let ((schema (clutch-db-sql-table-schema name)))
+      (if (or schema (eq (clutch-db-backend-key conn) 'sqlite))
+          (if-let* ((entry (clutch-db-find-table-entry conn name)))
+              (let ((entries (list entry)))
+                (clutch--cache-table-entry-comments conn entries)
+                (list :matches entries))
+            (when (and required schema)
+              (user-error "No such table: %s" name)))
+        (clutch--object-lookup conn (clutch-db-sql--unquote-identifier name) table-like-only)))))
 
 (defun clutch--remember-current-object (entry)
   "Store ENTRY as the current object for the active buffer."
@@ -665,7 +594,7 @@ When REQUIRED, report a missing qualified SQLite table."
 (defun clutch-object-at-point ()
   "Return the uniquely identified object entry at point, or nil."
   (clutch--preferred-object-match
-   (clutch--object-name-matches (clutch--object-name-at-point))))
+   (plist-get (clutch--object-lookup-at-point (clutch--object-name-at-point)) :matches)))
 
 (defun clutch-object-read (&optional prompt initial-input allowed-types)
   "Read and return a database object entry for the current connection.
@@ -673,25 +602,19 @@ INITIAL-INPUT can be an entry to preselect or editable text.
 PROMPT and ALLOWED-TYPES customize the reader."
   (clutch--ensure-connection)
   (clutch--warn-schema-cache-state clutch-connection)
-  (let* ((entries
-          (clutch--filter-object-entries-by-types
-           (clutch--object-entries clutch-connection)
-           allowed-types)))
+  (let ((entries (clutch--filter-object-entries-by-types
+                  (clutch--object-entries clutch-connection) allowed-types)))
     (clutch--remember-current-object
      (clutch--object-entry-reader
       clutch-connection
       (or prompt "Object: ")
       entries initial-input))))
 
-(defun clutch--buffer-current-object (&optional table-like-only allowed-types)
-  "Return the current object associated with the command context buffer.
-When TABLE-LIKE-ONLY is non-nil, only return table-like objects
-allowed by ALLOWED-TYPES."
+(defun clutch--buffer-current-object (allowed-types)
+  "Return the command buffer's current object if permitted by ALLOWED-TYPES."
   (let* ((buf (plist-get (clutch--command-connection-context) :buffer))
          (entry (buffer-local-value 'clutch-browser-current-object buf)))
     (when (and entry
-               (or (not table-like-only)
-                   (clutch--table-like-entry-p entry))
                (clutch--object-type-allowed-p entry allowed-types)
                (not (with-current-buffer buf
                       (or (clutch--query-buffer-p)
@@ -700,48 +623,42 @@ allowed by ALLOWED-TYPES."
 
 (defun clutch--object-resolution-plan (symbol local-entries &optional search-result)
   "Return a pure plan for SYMBOL, LOCAL-ENTRIES, and SEARCH-RESULT."
-  (let ((downcased (and symbol (downcase symbol)))
-        (hits (plist-get search-result :hits)))
-    (cond
-     ((null symbol) (list 'read local-entries nil))
-     ((cl-loop for entry in local-entries
-               thereis (string-prefix-p
-                         downcased
-                         (downcase (or (plist-get entry :name) ""))))
-      (list 'read local-entries symbol))
-     ((not (plist-get search-result :attempted)) '(search))
-     ((= (length hits) 1) (list 'return (car hits)))
-     ((> (length hits) 1) (list 'read hits symbol))
-     (t (list 'missing (or (plist-get search-result :full-entries)
-                           local-entries))))))
+  (if search-result
+      (pcase (plist-get search-result :hits)
+        ('nil (list 'missing (or (plist-get search-result :full-entries) local-entries)))
+        (`(,entry) (list 'return entry))
+        (hits (list 'read hits symbol)))
+    (let ((prefix (and symbol (downcase symbol))))
+      (if (or (null prefix)
+              (cl-loop for entry in local-entries
+                       thereis (string-prefix-p prefix (downcase (plist-get entry :name)))))
+          (list 'read local-entries symbol)
+        '(search)))))
 
-(defun clutch--on-demand-object-search (conn sym table-like-only allowed-types)
-  "Search for objects matching SYM on CONN beyond the local cache.
-Returns a list of matching entries from table search and, when cache is
-incomplete and TABLE-LIKE-ONLY is nil, from a sync-refreshed full snapshot.
-Results are filtered by ALLOWED-TYPES and deduplicated."
+(defun clutch--on-demand-object-search (conn sym table-like-only allowed-types entries)
+  "Search CONN for SYM beyond ENTRIES.
+Respect TABLE-LIKE-ONLY and ALLOWED-TYPES.  Reuse the picker's tables
+when fetching the remaining categories."
   (let* ((table-hits (clutch-db-search-table-entries conn sym))
-         (full-entries
-          (when (and (not table-like-only)
-                     (not (clutch--object-cache-complete-p conn)))
-            (clutch--filter-object-entries-by-types
-             (clutch--object-entries conn t)
-             allowed-types)))
-         (name-from-full
-          (when full-entries
-            (let ((downcased (downcase sym)))
-              (seq-filter
-               (lambda (e)
-                 (string-prefix-p downcased
-                                  (downcase (or (plist-get e :name) ""))))
-               full-entries)))))
-    (list :attempted t
-          :hits (clutch--filter-object-entries-by-types
-                 (clutch--merge-object-entries table-hits name-from-full)
-                 allowed-types)
-          :full-entries full-entries)))
+         (extra (unless (or table-like-only (clutch--object-cache-complete-p conn))
+                  (clutch--store-object-cache
+                   conn (apply #'clutch--merge-object-entries
+                               (mapcar (lambda (category)
+                                         (clutch-db-list-objects conn category))
+                                       clutch--object-categories)))))
+         (prefix (downcase sym))
+         (matches (seq-filter (lambda (entry)
+                                (string-prefix-p prefix (downcase (plist-get entry :name))))
+                              extra))
+         (hits (clutch--filter-object-entries-by-types
+                (clutch--merge-object-entries table-hits matches) allowed-types)))
+    (list :hits hits
+          :full-entries (when (and extra (not hits))
+                          (clutch--merge-object-entries
+                           (seq-filter #'clutch--table-like-entry-p entries)
+                           (clutch--filter-object-entries-by-types extra allowed-types))))))
 
-(defun clutch--resolve-object-entry (prompt &optional table-like-only allowed-types pick-table-at-point)
+(defun clutch--resolve-object-entry (prompt &optional allowed-types pick-table-at-point)
   "Return the object entry for PROMPT in the current buffer context.
 Uses a layered resolution strategy:
 1. Buffer-local current object or exact match at point
@@ -750,54 +667,51 @@ Uses a layered resolution strategy:
 4. On-demand remote search → direct return or picker with results
 5. No match → picker with full candidate list, no pre-fill
 
-TABLE-LIKE-ONLY and ALLOWED-TYPES refine the candidate set.
+ALLOWED-TYPES limits both the metadata requested and the candidates offered.
 With PICK-TABLE-AT-POINT, preselect an exact table-like match in the picker."
-  (let* ((current (or clutch--object-dispatch-entry
+  (let* ((table-like-only (and allowed-types
+                               (cl-subsetp allowed-types clutch--table-like-types :test #'equal)))
+         (current (or clutch--object-dispatch-entry
                       (and (eq transient-current-command 'clutch-object-actions-menu)
                            clutch--object-action-entry)
-                      (clutch--buffer-current-object table-like-only allowed-types)))
+                      (clutch--buffer-current-object allowed-types)))
          (name (unless current (clutch--object-name-at-point)))
-         (all (and name (clutch--object-name-matches name table-like-only t)))
-         (at-point (and pick-table-at-point (clutch--preferred-object-match all)))
-         (matches (clutch--filter-object-entries-by-types all allowed-types)))
+         (lookup (and name (clutch--object-lookup-at-point name table-like-only t)))
+         (all (plist-get lookup :matches))
+         (matches (clutch--filter-object-entries-by-types all allowed-types))
+         (preferred (clutch--preferred-object-match matches))
+         (preselect (and pick-table-at-point preferred
+                         (clutch--table-like-entry-p preferred)
+                         (eq preferred (clutch--preferred-object-match all)))))
     (clutch--remember-current-object
      (cond
       (current)
-      ((and at-point (clutch--table-like-entry-p at-point) (memq at-point matches))
-       (clutch-object-read prompt at-point allowed-types))
-      ((clutch--preferred-object-match matches table-like-only))
-      ((> (length matches) 1)
-       (clutch--object-entry-reader clutch-connection
-                                    prompt
-                                    matches
-                                    name))
+      ((and preferred (not preselect)) preferred)
+      ((and (not preselect) (> (length matches) 1))
+       (clutch--object-entry-reader clutch-connection prompt matches name))
       (t
        (clutch--ensure-connection)
        (clutch--warn-schema-cache-state clutch-connection)
-       (let* ((entries
-               (clutch--filter-object-entries-by-types
-                (if table-like-only
-                    (clutch--browseable-object-entries clutch-connection)
-                  (clutch--object-entries clutch-connection))
-                allowed-types))
-              (plan (clutch--object-resolution-plan name entries)))
+       (let* ((entries (clutch--filter-object-entries-by-types
+                        (if (plist-member lookup :entries)
+                            (plist-get lookup :entries)
+                          (clutch--object-entries clutch-connection table-like-only))
+                        allowed-types))
+              (plan (if preselect (list 'read entries preferred)
+                      (clutch--object-resolution-plan name entries))))
          (when (eq (car plan) 'search)
            (setq plan
                  (clutch--object-resolution-plan
                   name entries
-                  (if (clutch-db-live-p clutch-connection)
-                      (clutch--on-demand-object-search
-                       clutch-connection name table-like-only allowed-types)
-                    '(:attempted t)))))
+                  (clutch--on-demand-object-search
+                   clutch-connection name table-like-only allowed-types entries))))
          (pcase plan
-          (`(return ,entry) entry)
-          (`(read ,candidates ,initial)
-           (clutch--object-entry-reader clutch-connection
-                                        prompt candidates initial))
-          (`(missing ,candidates)
-           (message "No matching object found for: %s" name)
-           (clutch--object-entry-reader clutch-connection
-                                        prompt candidates nil)))))))))
+           (`(return ,entry) entry)
+           (`(read ,candidates ,initial)
+            (clutch--object-entry-reader clutch-connection prompt candidates initial))
+           (`(missing ,candidates)
+            (message "No matching object found for: %s" name)
+            (clutch--object-entry-reader clutch-connection prompt candidates nil)))))))))
 
 (defun clutch--object-entry-label (entry)
   "Return a compact source/type label for object ENTRY."
@@ -839,17 +753,17 @@ With PICK-TABLE-AT-POINT, preselect an exact table-like match in the picker."
                           (and (string= left-schema right-schema)
                                (string< left-name right-name)))))))))
 
-(defun clutch--browseable-object-entries (conn &optional refresh)
+(defun clutch--browseable-object-entries (conn)
   "Return the base browseable object entry list for CONN.
 Includes both schema/browser entries and search-discovered entries so object
 selection can surface objects from different Oracle sources and types.  A
 backend that searches objects by name, because its listing is too slow for
-every command, is listed once per schema cache generation, and REFRESH lists
-it again.  Other backends are listed on every call: their objects also change
+every command, is listed once per schema cache generation.  Other
+backends are listed on every call: their objects also change
 through commands that never refresh the schema cache, such as Redis writes or
 an insert that creates a MongoDB collection."
   (let* ((cacheable (clutch-db-object-name-search-p conn))
-         (cached (if (and cacheable (not refresh))
+         (cached (if cacheable
                      (gethash conn clutch--browseable-object-cache 'missing)
                    'missing)))
     (if (not (eq cached 'missing))
@@ -870,40 +784,29 @@ an insert that creates a MongoDB collection."
            return buf))
 
 (defun clutch--insert-console-sql-block (sql)
-  "Insert SQL into the current console with normalized blank-line spacing."
-  (let ((nonblank-re "[^[:space:]\n\r\t]"))
-    (if (not (save-excursion
-               (goto-char (point-min))
-               (re-search-forward nonblank-re nil t)))
-        (progn
-          (erase-buffer)
-          (insert sql))
-      (let* ((pos (point))
-             (before-p (save-excursion
-                         (goto-char pos)
-                         (re-search-backward nonblank-re nil t)))
-             (after-p (save-excursion
-                        (goto-char pos)
-                        (re-search-forward nonblank-re nil t)))
-             (before-nl
-              (and before-p
-                   (save-excursion
-                     (goto-char pos)
-                     (let ((end (point)))
-                       (skip-chars-backward " \t\n")
-                       (cl-count ?\n (buffer-substring-no-properties
-                                      (point) end))))))
-             (after-nl
-              (and after-p
-                   (save-excursion
-                     (goto-char pos)
-                     (let ((start (point)))
-                       (skip-chars-forward " \t\n")
-                       (cl-count ?\n (buffer-substring-no-properties
-                                      start (point))))))))
-        (insert (if before-p (make-string (max 0 (- 2 before-nl)) ?\n) "")
-                sql
-                (if after-p (make-string (max 0 (- 2 after-nl)) ?\n) ""))))))
+  "Insert SQL as a separate statement and leave point on it."
+  (when (derived-mode-p 'clutch-mode)
+    (pcase-let* ((`(,text . ,breaks) (clutch--statement-scan))
+                 (pos (- (point) (point-min)))
+                 (`(,beg . ,end) (clutch-db-sql-context-bounds-from-breaks text pos breaks)))
+      ;; Introducing the first semicolon changes how C-c C-c splits the entire console.
+      (when (and (null breaks) (not (string-blank-p text)))
+        (setq sql (string-remove-suffix ";" sql)))
+      (when (< (clutch-db-sql--skip-space text beg pos) pos)
+        (goto-char (+ (point-min)
+                      (cond ((null breaks) end)
+                            ((= end (length text)) beg)
+                            (t (clutch-db-sql-statement-start text (1+ end)))))))))
+  (let ((before (save-excursion (skip-chars-backward " \t\r\n") (point)))
+        (after (save-excursion (skip-chars-forward " \t\r\n") (point))))
+    (if (and (= before (point-min)) (= after (point-max)))
+        (progn (erase-buffer) (insert sql))
+      (unless (= after (point-max))
+        (save-excursion
+          (insert (make-string (max 0 (- 2 (how-many "\n" (point) after))) ?\n))))
+      (unless (= before (point-min))
+        (insert (make-string (max 0 (- 2 (how-many "\n" before (point)))) ?\n)))
+      (insert sql))))
 
 (defun clutch--object-fqname (entry)
   "Return a display FQNAME for object ENTRY."
@@ -944,10 +847,12 @@ server's default-schema position between two dots."
 
 (defun clutch--object-view-buffer (conn kind entry &optional suffix)
   "Return the buffer for KIND of ENTRY on CONN, with optional SUFFIX."
-  (let ((name (format "*clutch %s: %s%s%s · %s*" kind
+  (let ((name (format "*clutch %s: %s%s%s%s · %s*" kind
                       (if-let* ((catalog (plist-get entry :catalog)))
                           (concat catalog ".") "")
                       (clutch--object-fqname entry)
+                      (if-let* ((table (plist-get entry :target-table)))
+                          (format " (%s)" table) "")
                       (if suffix (concat " " suffix) "")
                       (clutch--connection-key conn))))
     (clutch--connection-view-buffer conn name t)))
@@ -1001,10 +906,11 @@ TITLE-SUFFIX, when non-nil, disambiguates the generated buffer name."
   "Return non-nil when ENTRY is a document collection object."
   (string= (clutch--object-type-string entry) "COLLECTION"))
 
-(defun clutch--object-supports-jump-target-p (entry)
-  "Return non-nil when ENTRY supports forward relationship jumps."
-  (member (clutch--object-type-string entry)
-          '("SYNONYM" "INDEX" "TRIGGER")))
+(defun clutch--object-jump-target-name (entry)
+  "Return the target name supplied by ENTRY for a forward jump."
+  (pcase (clutch--object-type-string entry)
+    ("SYNONYM" (plist-get entry :target-name))
+    ((or "INDEX" "TRIGGER") (plist-get entry :target-table))))
 
 (defun clutch--object-summary-rows (entry)
   "Return summary label/value rows for object ENTRY."
@@ -1089,26 +995,24 @@ TITLE-SUFFIX, when non-nil, disambiguates the generated buffer name."
                     (or (plist-get param :type) "")
                     (and mode (not (string-empty-p mode)) mode)))))
 
-(defun clutch--object-related-entries (conn entry type &optional refresh)
-  "Return related TYPE entries for table-like ENTRY on CONN.
-Once the warmup has loaded TYPE its cached entries are used; before that
-only ENTRY's table is asked for, on backends that can do so, and the
-schema is never listed.  When REFRESH is non-nil, list TYPE again."
-  (when-let* ((name (plist-get entry :name))
-              (category (clutch--object-type-category type))
-              (objects (cond
-                        (refresh (clutch--object-type-entries conn type t))
-                        ((memq category
-                               (clutch--object-cache-loaded-categories conn))
-                         (clutch--object-cache-type-entries conn type))
-                        (t (clutch-db-table-objects conn name category)))))
-    (seq-filter
-     (lambda (candidate)
-       (and (equal (clutch--normalize-object-type (plist-get candidate :type))
-                   (clutch--normalize-object-type type))
-            (string= (downcase (or (plist-get candidate :target-table) ""))
-                     (downcase name))))
-     objects)))
+(defun clutch--object-related-entries (conn entry category)
+  "Return indexes or triggers for ENTRY, even after CONN has switched schema."
+  (let* ((name (plist-get entry :name))
+         (schema (plist-get entry :schema))
+         (catalog (plist-get entry :catalog))
+         (loaded (memq category (clutch--object-cache-loaded-categories conn)))
+         (current (and loaded schema (clutch-db-current-schema conn))))
+    (if (and loaded (or (not current) (equal current schema))
+             (or (not catalog) (equal catalog (alist-get 'catalog (clutch-db-metadata-scope conn)))))
+        (let ((type (clutch--object-category-type category)))
+          (seq-filter
+           (lambda (obj)
+             (and (equal (plist-get obj :type) type)
+                  (equal (plist-get obj :target-table) name)
+                  (or (not schema) (equal (plist-get obj :schema) schema))))
+           (clutch--object-cache-entries conn)))
+      (apply #'clutch-db-table-objects conn name category
+             (clutch-db--namespace-arguments schema catalog)))))
 
 (defun clutch--object-index-rows (indexes)
   "Return describe rows for INDEXES."
@@ -1156,9 +1060,9 @@ schema is never listed.  When REFRESH is non-nil, list TYPE again."
                                   #'clutch--object-column-cells
                                 #'list)
                               details)))
-              (when-let* ((indexes (clutch--object-related-entries conn entry "INDEX")))
+              (when-let* ((indexes (clutch--object-related-entries conn entry 'indexes)))
                 (cons "Indexes" (clutch--object-index-rows indexes)))
-              (when-let* ((triggers (clutch--object-related-entries conn entry "TRIGGER")))
+              (when-let* ((triggers (clutch--object-related-entries conn entry 'triggers)))
                 (cons "Triggers"
                       (mapcar (lambda (trigger)
                                 (list (or (plist-get trigger :name) "")
@@ -1167,20 +1071,6 @@ schema is never listed.  When REFRESH is non-nil, list TYPE again."
                                              (plist-get trigger :event)
                                              (plist-get trigger :status)))))
                               triggers)))))))
-    ("COLLECTION"
-     (let ((name (plist-get entry :name)))
-       (delq nil
-             (list
-              (when-let* ((details (or (clutch--ensure-column-details conn name t)
-                                       (clutch-db-list-columns conn name))))
-                (cons "Fields"
-                      (mapcar (if (and details (plist-get (car-safe details) :name))
-                                  #'clutch--object-column-cells
-                                #'list)
-                              details)))
-              (when-let* ((indexes (clutch--object-related-entries
-                                    conn entry "INDEX" t)))
-                (cons "Indexes" (clutch--object-index-rows indexes)))))))
     ("KEY"
      (when-let* ((details (clutch-db-object-details conn entry)))
        (list
@@ -1224,11 +1114,15 @@ schema is never listed.  When REFRESH is non-nil, list TYPE again."
          sections))
        "\n\n"))))
 
-(defun clutch--refresh-object-describe-metadata (conn entry)
-  "Invalidate CONN metadata that should be live for describing ENTRY."
+(defun clutch--refresh-object-describe-metadata (conn entry &optional opening)
+  "Invalidate CONN metadata for ENTRY.
+When OPENING, retain the comment from a fresh table listing."
   (when (member (clutch--object-type-string entry) '("TABLE" "VIEW" "COLLECTION"))
     (when-let* ((name (plist-get entry :name)))
-      (clutch--clear-table-metadata-caches conn name))))
+      (clutch--clear-table-metadata-caches
+       conn name (and opening (plist-member entry :comment)
+                      (not (clutch-db-object-name-search-p conn))
+                      (clutch--table-comment-key conn name (plist-get entry :schema)))))))
 
 (defun clutch--fontify-object-describe ()
   "Apply lightweight highlighting to the current describe buffer."
@@ -1493,7 +1387,7 @@ When COLUMNS-ONLY is non-nil, label the comparison's limited scope."
       (user-error "Table comparison requires a live source connection"))
     (clutch--refuse-while-running source)
     (let* ((dialect (clutch--table-compare-dialect (clutch-db-backend-key source) params))
-           (entry (or entry (clutch--resolve-object-entry "Compare definition of: " t '("TABLE"))))
+           (entry (or entry (clutch--resolve-object-entry "Compare definition of: " '("TABLE"))))
            (source-label
             (or (cl-loop for buffer in (buffer-list)
                          when (eq (buffer-local-value 'clutch-connection buffer) source)
@@ -1546,7 +1440,7 @@ When COLUMNS-ONLY is non-nil, label the comparison's limited scope."
          (conn (clutch--require-object-connection context)))
     (clutch--remember-current-object entry)
     (clutch--with-object-error-capture source-buffer conn entry "describe"
-      (clutch--refresh-object-describe-metadata conn entry)
+      (clutch--refresh-object-describe-metadata conn entry t)
       (clutch--show-object-describe-buffer conn entry params product))))
 
 (defun clutch--object-browse-query (conn entry)
@@ -1580,7 +1474,7 @@ When COLUMNS-ONLY is non-nil, label the comparison's limited scope."
   "Run document collection ACTION-ID for ENTRY and show its metadata."
   (let* ((spec (clutch--object-action-spec action-id))
          (entry (or entry (clutch--resolve-object-entry
-                           (plist-get spec :prompt) t '("COLLECTION"))))
+                           (plist-get spec :prompt) '("COLLECTION"))))
          (context (clutch--document-object-action-context entry action-id))
          (conn (plist-get context :connection))
          (source-buffer (plist-get context :source-buffer))
@@ -1630,7 +1524,7 @@ When ENTRY is nil, use the current table-like object."
   (interactive)
   (let* ((context (clutch--command-connection-context))
          (entry (or entry
-                    (clutch--resolve-object-entry "Browse object: " t)))
+                    (clutch--resolve-object-entry "Browse object: " clutch--table-like-types)))
          (type (clutch--object-type-string entry)))
     (unless (clutch--table-like-entry-p entry)
       (user-error "%s %s does not support row browsing"
@@ -1664,31 +1558,18 @@ When ENTRY is nil, use the current table-like object."
 
 (defun clutch--resolve-object-targets (conn entry)
   "Return target object entries for ENTRY on CONN."
-  (let ((type (upcase (or (plist-get entry :type) ""))))
-    (pcase type
-      ((or "INDEX" "TRIGGER")
-       (let* ((target-table (plist-get entry :target-table))
-              (matches (and target-table
-                            (clutch--object-matches-by-name conn target-table t))))
-         (or matches
-             (when target-table
-               (list (list :name target-table
-                           :type "TABLE"
-                           :schema (plist-get entry :schema)
-                           :source-schema (plist-get entry :source-schema)))))))
-      ("SYNONYM"
-       (when-let* ((target-name (plist-get entry :target-name)))
-         (clutch--filter-object-target-matches
-          (clutch--object-matches-by-name conn target-name)
-          (plist-get entry :target-schema))))
-      (_ nil))))
+  (when-let* ((name (clutch--object-jump-target-name entry)))
+    (let* ((synonym (equal (clutch--object-type-string entry) "SYNONYM"))
+           (matches (plist-get (clutch--object-lookup conn name (not synonym)) :matches)))
+      (if synonym
+          (clutch--filter-object-target-matches matches (plist-get entry :target-schema))
+        (or matches
+            (list (list :name name :type "TABLE"
+                        :schema (plist-get entry :schema)
+                        :source-schema (plist-get entry :source-schema))))))))
 
 (defun clutch--read-object-target (conn entry)
   "Read a target object for ENTRY on CONN."
-  (unless (clutch--object-supports-jump-target-p entry)
-    (user-error "%s %s has no target object"
-                (clutch--object-type-string entry)
-                (clutch--object-display-name entry)))
   (let ((targets (clutch--resolve-object-targets conn entry)))
     (pcase (length targets)
       (0 (user-error "No target object for %s %s"
@@ -1805,7 +1686,7 @@ When ENTRY is nil, use the current table-like object."
      :key "j"
      :label "Jump target"
      :command clutch-object-jump-target
-     :predicate clutch--object-supports-jump-target-p)
+     :predicate clutch--object-jump-target-name)
     (:id copy-name
      :key "n"
      :label "Copy name"
@@ -1864,12 +1745,6 @@ When ENTRY is nil, use the current table-like object."
   (clutch--remember-current-object entry)
   (funcall (plist-get (clutch--object-action-spec action-id) :command) entry))
 
-(defun clutch--object-act-jump-target-p ()
-  "Return non-nil when the current action target supports forward jumps."
-  (let ((entry clutch--object-action-entry))
-    (and entry
-         (clutch--object-supports-jump-target-p entry))))
-
 (defun clutch--object-act-backend-action-p (action-id)
   "Return non-nil if ACTION-ID is available for current action target."
   (let ((entry clutch--object-action-entry)
@@ -1917,7 +1792,7 @@ When ENTRY is nil, use the current table-like object."
      clutch-object-show-stats
      :inapt-if (lambda () (not (clutch--object-act-backend-action-p 'show-stats))))]
    ["Navigate"
-    :if clutch--object-act-jump-target-p
+    :if (lambda () (clutch--object-jump-target-name clutch--object-action-entry))
     ("j" (lambda () (clutch--object-action-label 'jump-target))
      clutch-object-jump-target)]
    ["Copy"
@@ -1943,7 +1818,7 @@ When ENTRY is nil, use the current table-like object."
   "Resolve ENTRY, or an object at point, and run its default action."
   (interactive)
   (let ((entry (or entry (clutch--resolve-object-entry
-                          "Jump to object: " nil clutch-primary-object-types
+                          "Jump to object: " clutch-primary-object-types
                           (or (clutch--query-buffer-p) (derived-mode-p 'clutch-repl-mode))))))
     (clutch--run-object-action entry (clutch--object-default-action-id entry))))
 
@@ -1964,7 +1839,7 @@ When PREDICATE is non-nil, keep only action specs matching it."
   "Return the Embark target type for ENTRY on CONN."
   (cond
    ((not (clutch--object-definitions-available-p conn)) 'clutch-cassandra-object)
-   ((clutch--object-supports-jump-target-p entry) 'clutch-target-object)
+   ((clutch--object-jump-target-name entry) 'clutch-target-object)
    (t 'clutch-object)))
 
 ;;;; Embark integration (optional)

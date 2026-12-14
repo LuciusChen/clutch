@@ -441,7 +441,6 @@ A nil BUFFER explicitly clears the connection-scoped record."
     (when-let* ((sql (plist-get normalized :sql)))
       (setq normalized (plist-put normalized :sql-preview
                                   (clutch--debug-sql-preview sql)))
-      (setq normalized (plist-put normalized :sql-length (length sql)))
       (cl-remf normalized :sql))
     normalized))
 

@@ -4270,14 +4270,12 @@ connection's own schema.  A driver without schemas reports an empty one."
           (clutch-jdbc-agent-version "0.1.2"))
       (make-directory (expand-file-name "drivers" tmpdir) t)
       (with-temp-file jar (insert "placeholder"))
-      (cl-letf (((symbol-function 'clutch-jdbc--agent-jar-valid-p)
-                 (lambda (_jar) t)))
-        (let ((err (should-error
-                    (clutch-jdbc--setup-prerequisites 'sqlserver)
-                    :type 'user-error)))
-          (should (string-match-p
-                   "Run M-x clutch-jdbc-install-driver RET sqlserver"
-                   (cadr err))))))))
+      (let ((err (should-error
+                  (clutch-jdbc--setup-prerequisites 'sqlserver)
+                  :type 'user-error)))
+        (should (string-match-p
+                 "Run M-x clutch-jdbc-install-driver RET sqlserver"
+                 (cadr err)))))))
 
 (ert-deftest clutch-db-test-jdbc-setup-prerequisites-reports-manual-driver-url ()
   "Missing manual JDBC drivers should report the download URL and destination."
@@ -4287,14 +4285,12 @@ connection's own schema.  A driver without schemas reports an empty one."
            (dest (expand-file-name "db2jcc4.jar" (expand-file-name "drivers" tmpdir))))
       (make-directory (expand-file-name "drivers" tmpdir) t)
       (with-temp-file jar (insert "placeholder"))
-      (cl-letf (((symbol-function 'clutch-jdbc--agent-jar-valid-p)
-                 (lambda (_jar) t)))
-        (let ((err (should-error (clutch-jdbc--setup-prerequisites 'db2)
-                                 :type 'user-error)))
-          (should (string-match-p "requires manual download" (cadr err)))
-          (should (string-match-p "ibm.com/support/pages/db2-jdbc-driver-versions-and-downloads"
-                                  (cadr err)))
-          (should (string-match-p (regexp-quote dest) (cadr err))))))))
+      (let ((err (should-error (clutch-jdbc--setup-prerequisites 'db2)
+                               :type 'user-error)))
+        (should (string-match-p "requires manual download" (cadr err)))
+        (should (string-match-p "ibm.com/support/pages/db2-jdbc-driver-versions-and-downloads"
+                                (cadr err)))
+        (should (string-match-p (regexp-quote dest) (cadr err)))))))
 
 (ert-deftest clutch-db-test-jdbc-install-driver-installs-oracle-i18n-companion ()
   "Installing Oracle JDBC should also install the orai18n companion jar."

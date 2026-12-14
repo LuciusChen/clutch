@@ -2124,9 +2124,7 @@ See `clutch-jdbc--catalog-folds-p'."
   "Return the schema that SQL table TOKEN names on JDBC CONN, or nil.
 See `clutch-jdbc--catalog-folds-p'."
   (if (clutch-jdbc--catalog-folds-p conn)
-      (let ((parts (clutch-db-sql--table-raw-parts token)))
-        (when (cdr parts)
-          (clutch-db-sql-fold-identifier conn (car (last parts 2)))))
+      (cl-call-next-method)
     (clutch-db-sql-table-schema token)))
 
 (cl-defmethod clutch-db--source-table-catalog ((_conn clutch-jdbc-conn) token)
@@ -2381,12 +2379,12 @@ JDBC drivers use backslash-escaped LIKE patterns."
                                       (string-replace "\\" "\\\\" name)))
     name))
 
-(defun clutch-jdbc--table-rows-async (conn callback errback &optional schema catalog)
-  "Read table rows on CONN in optional SCHEMA/CATALOG for CALLBACK or ERRBACK."
+(defun clutch-jdbc--table-rows-async (conn callback errback &optional schema)
+  "Read table rows on CONN in optional SCHEMA for CALLBACK or ERRBACK."
   (clutch-jdbc--rpc-async
    conn "get-tables"
    `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
-     ,@(clutch-jdbc--metadata-scope-params conn schema catalog))
+     ,@(clutch-jdbc--metadata-scope-params conn schema))
    (lambda (first)
      (clutch-jdbc--collect-cursor-async
       conn first
@@ -2788,8 +2786,8 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
   "Return table names matching PREFIX on CONN."
   (clutch-jdbc--complete-prefix conn nil prefix))
 
-(defun clutch-jdbc--search-table-entries (conn prefix &optional schema catalog)
-  "Return table entry plists matching PREFIX on JDBC CONN in SCHEMA/CATALOG."
+(defun clutch-jdbc--search-table-entries (conn prefix &optional schema)
+  "Return table entry plists matching PREFIX on JDBC CONN in SCHEMA."
   (if (clutch-jdbc--clickhouse-conn-p conn)
       (seq-filter
        (lambda (entry)
@@ -2801,7 +2799,7 @@ With CALLBACK, send the same search asynchronously and pass errors to ERRBACK."
                     conn "search-tables"
                     `((conn-id . ,(clutch-jdbc-conn-conn-id conn))
                       (prefix  . ,prefix)
-                      ,@(clutch-jdbc--metadata-scope-params conn schema catalog)))))
+                      ,@(clutch-jdbc--metadata-scope-params conn schema)))))
       (plist-get result :tables))))
 
 (cl-defmethod clutch-db-search-table-entries ((conn clutch-jdbc-conn) prefix)
@@ -2988,7 +2986,8 @@ default scope so cross-schema objects resolve in their owning schema."
     (plist-get column :column))
    (t (format "%s" column))))
 
-(defun clutch-jdbc--table-objects (conn table category &optional schema catalog)
+(cl-defmethod clutch-db-table-objects
+    ((conn clutch-jdbc-conn) table category &optional schema catalog)
   "Return CATEGORY entries for TABLE in SCHEMA/CATALOG on JDBC CONN."
   (when-let* ((spec (clutch-jdbc--object-category-spec category)))
     (let ((result (clutch-jdbc--rpc
@@ -2998,12 +2997,6 @@ default scope so cross-schema objects resolve in their owning schema."
                      ,@(clutch-jdbc--metadata-scope-params conn schema catalog)))))
       (mapcar #'clutch-jdbc--normalize-object-entry
               (plist-get result (plist-get spec :key))))))
-
-(cl-defmethod clutch-db-table-objects ((conn clutch-jdbc-conn) table category)
-  "Return CATEGORY entries for TABLE on JDBC CONN.
-The agent filters the indexes and triggers operations by table, so this
-never enumerates the schema the way `clutch-db-list-objects' does."
-  (clutch-jdbc--table-objects conn table category))
 
 (defun clutch-jdbc--unique-not-null-identities (conn table &optional schema catalog)
   "Return unique-not-null row identity candidates for TABLE on CONN.
@@ -3016,7 +3009,7 @@ without a unique index never asks for them."
                    (and (plist-get index :unique)
                         (string= (or (plist-get index :target-table) table)
                                  table)))
-                 (clutch-jdbc--table-objects conn table 'indexes schema catalog)))
+                 (clutch-db-table-objects conn table 'indexes schema catalog)))
         (not-null (make-hash-table :test 'equal)))
     (dolist (detail (and unique
                          (apply #'clutch-db-column-details conn table

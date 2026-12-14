@@ -2148,10 +2148,11 @@ A quoted TOKEN keeps its case, and an unquoted one folds as
       (clutch-db-sql-fold-identifier conn name))))
 
 (cl-defgeneric clutch-db--source-table-schema (conn token)
-  "Return source schema for CONN and SQL table TOKEN, or nil."
-  (:method ((_conn t) token)
-    (ignore token)
-    nil))
+  "Return the schema that SQL table TOKEN names on CONN, or nil."
+  (:method ((conn t) token)
+    (let ((parts (clutch-db-sql--table-raw-parts token)))
+      (when (cdr parts)
+        (clutch-db-sql-fold-identifier conn (car (last parts 2)))))))
 
 (cl-defgeneric clutch-db--source-table-catalog (conn token)
   "Return source catalog for CONN and SQL table TOKEN, or nil."
@@ -2371,12 +2372,11 @@ Return nil when the backend does not support direct column completion."
 CATEGORY is one of: indexes, sequences, procedures, functions, triggers."
   (:method ((_conn t) _category) nil))
 
-(cl-defgeneric clutch-db-table-objects (conn table category)
-  "Return object entry plists for CATEGORY that belong to TABLE on CONN.
-CATEGORY is indexes or triggers.  A backend that can ask for one table's
-objects implements this; the default returns nil rather than list the
-whole category, which is the object warmup's job."
-  (:method ((_conn t) _table _category) nil))
+(cl-defgeneric clutch-db-table-objects (conn table category &optional schema catalog)
+  "Return TABLE's indexes or triggers in CATEGORY on CONN.
+SCHEMA and CATALOG qualify TABLE as in `clutch-db-column-details'.
+Without a table-specific lookup, leave discovery to the object warmup."
+  (:method ((_conn t) _table _category &optional _schema _catalog) nil))
 
 (cl-defgeneric clutch-db-list-objects-async (conn category callback &optional errback)
   "Fetch object entry plists for CATEGORY on CONN asynchronously.

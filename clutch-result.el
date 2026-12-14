@@ -288,17 +288,13 @@ needing a database lookup, leaving nil at other positions."
 (defun clutch--result-column-details (conn table)
   "Return cached CONN/TABLE details in result order, with nil for expressions."
   (when-let* ((details (clutch--cached-column-details conn table)))
-    (let ((by-name (make-hash-table :test 'equal))
-          (defs clutch--result-column-defs))
+    (let ((by-name (make-hash-table :test 'equal)))
       (dolist (detail details)
         (let ((name (plist-get detail :name)))
           (push (cons name detail) (gethash (downcase name) by-name))))
-      (cl-loop for name in (clutch--result-source-column-names) for def = (pop defs)
+      (cl-loop for name in (clutch--result-source-column-names)
                for matches = (and name (gethash (downcase name) by-name))
-               collect (or (cdr (clutch-db-assoc-column conn name matches))
-                           ;; Older result definitions have only a display label.
-                           (and (not (plist-member def :source-column))
-                                (not (cdr matches)) (cdar matches)))))))
+               collect (cdr (clutch-db-assoc-column conn name matches))))))
 
 (defun clutch--foreign-key-column-info (conn table col-names)
   "Index CONN's cached TABLE relations by the result fields in COL-NAMES."
@@ -4667,7 +4663,7 @@ supply its links, expansion state and label width."
         (insert (apply #'propertize (concat "  → " target) 'face 'shadow cell-props))))
     (insert "\n")))
 
-(defun clutch-record--render (&optional _ignore-auto _noconfirm)
+(defun clutch-record--render ()
   "Render the current row in the Record buffer."
   (unless (buffer-live-p clutch-record--result-buffer)
     (user-error "Result buffer no longer exists"))

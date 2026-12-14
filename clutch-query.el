@@ -821,8 +821,7 @@ When hidden keys supply row identity, the caller leaves KEYS nil."
 (defun clutch--prepare-row-identity-query (conn sql)
   "Return a row identity preparation plist for executing SQL on CONN.
 The returned plist contains :sql, :table, :candidate, :hidden-aliases,
-:augmented, and :identity-status.  If no identity candidate is available, :sql
-is the original SQL.
+and :identity-status.  Without an identity candidate, :sql is the original SQL.
 A query that starts with a WITH clause reads its table as
 `clutch--row-identity-cte-chain' finds it, and :cte is then non-nil.  When
 that finds none, the query has no table, so a CTE's name is never looked up
@@ -938,7 +937,6 @@ key would change the current row instead of the one shown."
             :writable-projection (if mixed-star 'none projection)
             :mixed-star mixed-star
             :cte (and chain t)
-            :augmented (and augment-p t)
             :identity-status identity-status
             :identity-error-message
             (and identity-error
@@ -1210,23 +1208,6 @@ its CASE or MERGE clauses belong to that statement until the semicolon."
     (format "Affected %s row(s)"
             (or (clutch-db-result-affected-rows result) 0))))
 
-(defun clutch--remember-execute-debug-event (connection phase sql
-                                                        &optional buffer summary
-                                                        elapsed context)
-  "Record an execute debug event.
-CONNECTION, PHASE, SQL, BUFFER, SUMMARY, ELAPSED, and CONTEXT describe it."
-  (when clutch-debug-mode
-    (clutch--remember-debug-event
-     :buffer buffer
-     :connection connection
-     :op "execute"
-     :phase phase
-     :backend (and connection (clutch-db-backend-key connection))
-     :sql sql
-     :summary summary
-     :elapsed elapsed
-     :context context)))
-
 (defun clutch--read-resolution-context (connection)
   "Return CONNECTION's `clutch-db-resolution-context', or `unknown'.
 The statement has succeeded, so an error or a quit while asking only
@@ -1336,11 +1317,13 @@ and signal `clutch-query-interrupted'."
                           identity-sql))
                        (retried-ambiguous nil)
                        (start (float-time)))
-                  (clutch--remember-execute-debug-event
-                   connection "start" sql source-buffer nil nil
-                   (and prepare-result-p
-                        (list :execution-sql (clutch--debug-sql-preview execution-sql)
-                              :server-pageable server-pageable)))
+                  (when clutch-debug-mode
+                    (clutch--remember-debug-event
+                     :buffer source-buffer :connection connection
+                     :op "execute" :phase "start" :sql sql
+                     :context (and prepare-result-p
+                                   (list :execution-sql (clutch--debug-sql-preview execution-sql)
+                                         :server-pageable server-pageable))))
                   (cl-labels
                       ((finish (result err &optional cancelled)
                          (if (and err (not cancelled) (not retried-ambiguous)
@@ -1384,9 +1367,12 @@ and signal `clutch-query-interrupted'."
                                              connection))
                                      (when (clutch-db-result-columns result)
                                        (setq result-query-p t))
-                                     (clutch--remember-execute-debug-event
-                                      connection "success" sql source-buffer
-                                      (clutch--query-debug-summary result) elapsed)
+                                     (when clutch-debug-mode
+                                       (clutch--remember-debug-event
+                                        :buffer source-buffer :connection connection
+                                        :op "execute" :phase "success" :sql sql
+                                        :summary (clutch--query-debug-summary result)
+                                        :elapsed elapsed))
                                      (unless result-query-p
                                        (clutch--forget-row-identities connection))
                                      (list :result result

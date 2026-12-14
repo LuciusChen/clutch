@@ -1480,11 +1480,9 @@ appropriate."
 
 (defun clutch--sql-column-key (conn table)
   "Return the metadata key for SQL TABLE on CONN."
-  (if-let* ((namespace (clutch-db-sql-table-schema table)))
-      (clutch--table-key
-       (clutch-db--source-table-name conn table)
-       (or (clutch-db--source-table-schema conn table) namespace)
-       (clutch-db--source-table-catalog conn table))
+  (if-let* ((schema (clutch-db--source-table-schema conn table)))
+      (clutch--table-key (clutch-db--source-table-name conn table) schema
+                         (clutch-db--source-table-catalog conn table))
     table))
 
 (defun clutch--scoped-column-values (conn schema key)

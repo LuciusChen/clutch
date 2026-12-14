@@ -357,7 +357,7 @@ Suggested global binding:
 
 - `C-c C-j` resolves the object at point or opens a flat annotated picker (`clutch-primary-object-types` defaults to `TABLE`, `VIEW`, `SYNONYM`, `COLLECTION`, `KEY`; slower categories warm in the background). Default `RET` actions: browse (`SELECT *` / MongoDB find / Redis read) for tables/views/synonyms/collections/keys, show source for routines/triggers, show DDL for indexes/sequences. Works smoothly with [orderless](https://github.com/oantolin/orderless) annotations (`&public`, `&synonym`, `&view`).
 - `C-c C-d` describes the object at point or prompts. Describe buffers stay separate per connection.
-- `C-c C-o` opens the shared object action menu (also exposed via Embark when installed): `d` describe, `s` show DDL/source, `c` compare table definition, `r` ER view, `j` jump to target (indexes/triggers/synonyms), `n` copy name, `f` copy qualified name.
+- `C-c C-o` opens the shared object action menu (also exposed via Embark when installed): `d` describe, `s` show DDL/source, `c` compare table definition, `r` ER view, `j` jump to a known target, `n` copy name, `f` copy qualified name.
 
 ![Object describe buffer with action hints and column metadata.](screenshots/object-describe-basic.png)
 
@@ -387,7 +387,7 @@ When [embark](https://github.com/oantolin/embark) is installed, Clutch registers
 | `c` | Compare table definition |
 | `r` | ER diagram (tables) |
 | `i` / `e` / `v` / `t` | MongoDB: index insight / explain sample / validation / stats |
-| `j` | Jump to target (synonyms, indexes, triggers) |
+| `j` | Jump to the target of an index, trigger, or synonym when the backend supplies its name |
 | `n` / `f` | Copy object name / fully-qualified name |
 
 Without Embark, `C-c C-o` provides the same actions in a `transient` menu.

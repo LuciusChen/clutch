@@ -38,7 +38,7 @@
      :display-name "SQL Server"
      :sleep-sql "WAITFOR DELAY '00:00:%02d'"
      :capabilities (:result-workflow :updateable-workflow :manual-savepoint
-                    :async-cancel :select-into))
+                    :object-describe :async-cancel :select-into))
     (:id oracle
      :backend oracle
      :display-name "Oracle"

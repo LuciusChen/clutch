@@ -500,10 +500,7 @@ handler.  Return non-nil when queued."
 (defun clutch-db-mysql--primary-key-sql (table schema)
   "Build the metadata query for TABLE in SCHEMA."
   (format "SHOW KEYS FROM %s WHERE Key_name = 'PRIMARY'"
-          (if schema
-              (concat (mysql-escape-identifier schema) "."
-                      (mysql-escape-identifier table))
-            (mysql-escape-identifier table))))
+          (clutch-db-mysql--qualified-identifier table schema)))
 
 (defun clutch-db-mysql--column-details-sql (table schema)
   "Build the metadata query for TABLE in SCHEMA."
@@ -579,14 +576,16 @@ ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION"
    (format "TABLE_SCHEMA = %s AND TABLE_NAME = %s"
            (clutch-db-mysql--schema-literal schema) (mysql-escape-literal table))))
 
-(defun clutch-db-mysql--object-sql (category)
-  "Return the metadata query for object CATEGORY, or nil when unsupported."
+(defun clutch-db-mysql--object-sql (category &optional table schema)
+  "Return the metadata query for object CATEGORY, or nil when unsupported.
+TABLE limits index and trigger queries to one table in SCHEMA."
   (pcase category
     ('indexes
-     "SELECT DISTINCT INDEX_NAME, TABLE_NAME, NON_UNIQUE
+     (concat "SELECT DISTINCT INDEX_NAME, TABLE_NAME, NON_UNIQUE
 FROM INFORMATION_SCHEMA.STATISTICS
-WHERE TABLE_SCHEMA = DATABASE()
-ORDER BY TABLE_NAME, INDEX_NAME")
+WHERE TABLE_SCHEMA = " (clutch-db-mysql--schema-literal schema)
+             (when table (concat " AND TABLE_NAME = " (mysql-escape-literal table)))
+             "\nORDER BY TABLE_NAME, INDEX_NAME"))
     ((or 'procedures 'functions)
      (format "SELECT ROUTINE_NAME, ROUTINE_TYPE
 FROM INFORMATION_SCHEMA.ROUTINES
@@ -596,10 +595,11 @@ ORDER BY ROUTINE_NAME"
              (mysql-escape-literal
               (if (eq category 'procedures) "PROCEDURE" "FUNCTION"))))
     ('triggers
-     "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING
+     (concat "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING
 FROM INFORMATION_SCHEMA.TRIGGERS
-WHERE TRIGGER_SCHEMA = DATABASE()
-ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME")))
+WHERE TRIGGER_SCHEMA = " (clutch-db-mysql--schema-literal schema)
+             (when table (concat " AND EVENT_OBJECT_TABLE = " (mysql-escape-literal table)))
+             "\nORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME"))))
 
 (defun clutch-db-mysql--object-rows (schema category rows)
   "Convert object ROWS from SCHEMA and CATEGORY to entry plists."
@@ -618,6 +618,32 @@ ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME")))
           (list :name name :type "TRIGGER" :schema schema :source-schema schema
                 :target-table table :event event :timing timing :status "ENABLED")))))
    rows))
+
+(defun clutch-db-mysql--table-entries (conn predicate)
+  "Read table and view entries matching SQL PREDICATE on CONN."
+  (clutch-db--translate-library-error mysql-error
+    (let ((result (clutch-db-mysql--metadata-query
+                   conn
+                   (concat "SELECT TABLE_NAME, TABLE_TYPE, NULLIF(TABLE_COMMENT, ''), TABLE_SCHEMA
+FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND "
+                           predicate " ORDER BY TABLE_NAME, TABLE_SCHEMA"))))
+      (mapcar
+       (lambda (row)
+         (pcase-let ((`(,name ,table-type ,comment ,schema) row))
+           (list :name name
+                 :type (if (string= table-type "VIEW") "VIEW" "TABLE")
+                 :schema schema
+                 :source-schema schema
+                 :comment comment)))
+       (mysql-result-rows result)))))
+
+(defun clutch-db-mysql--objects (conn category &optional table schema)
+  "Read MySQL objects in CATEGORY on CONN, optionally for TABLE in SCHEMA."
+  (clutch-db--translate-library-error mysql-error
+    (when-let* ((sql (clutch-db-mysql--object-sql category table schema)))
+      (clutch-db-mysql--object-rows
+       (or schema (clutch-db-database conn)) category
+       (mysql-result-rows (clutch-db-mysql--metadata-query conn sql))))))
 
 (defun clutch-db-mysql--column-metadata-async (conn table schema outcome continue &optional background)
   "Read TABLE columns and key metadata on CONN in SCHEMA asynchronously.
@@ -961,24 +987,17 @@ missed a USE or a DROP that changed the database."
 
 (cl-defmethod clutch-db-list-table-entries ((conn mysql-conn) &optional all-schemas)
   "Return table and view entries on CONN, across databases if ALL-SCHEMAS."
-  (clutch-db--translate-library-error mysql-error
-    (let ((result (clutch-db-mysql--metadata-query
-                   conn
-                   (concat "SELECT TABLE_NAME, TABLE_TYPE, NULLIF(TABLE_COMMENT, ''), TABLE_SCHEMA
-FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND "
-                           (if all-schemas
-                               "TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')"
-                             "TABLE_SCHEMA = DATABASE()")
-                           " ORDER BY TABLE_NAME, TABLE_SCHEMA"))))
-      (mapcar
-       (lambda (row)
-         (pcase-let ((`(,name ,table-type ,comment ,schema) row))
-           (list :name name
-                 :type (if (string= table-type "VIEW") "VIEW" "TABLE")
-                 :schema schema
-                 :source-schema schema
-                 :comment comment)))
-       (mysql-result-rows result)))))
+  (clutch-db-mysql--table-entries
+   conn (if all-schemas
+            "TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')"
+          "TABLE_SCHEMA = DATABASE()")))
+
+(cl-defmethod clutch-db-find-table-entry ((conn mysql-conn) token)
+  "Look up the table or view named by SQL TOKEN on CONN."
+  (car (clutch-db-mysql--table-entries
+        conn (format "TABLE_SCHEMA = %s AND TABLE_NAME = %s"
+                     (clutch-db-mysql--schema-literal (clutch-db--source-table-schema conn token))
+                     (mysql-escape-literal (clutch-db--source-table-name conn token))))))
 
 (cl-defmethod clutch-db-resolve-column-names ((conn mysql-conn) names source-token)
   "Read original field names for NAMES on SOURCE-TOKEN in CONN's session."
@@ -1000,11 +1019,12 @@ FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND "
 
 (cl-defmethod clutch-db-list-objects ((conn mysql-conn) category)
   "Return object entry plists for CATEGORY on MySQL CONN."
-  (clutch-db--translate-library-error mysql-error
-    (when-let* ((sql (clutch-db-mysql--object-sql category)))
-      (clutch-db-mysql--object-rows
-       (clutch-db-database conn) category
-       (mysql-result-rows (clutch-db-mysql--metadata-query conn sql))))))
+  (clutch-db-mysql--objects conn category))
+
+(cl-defmethod clutch-db-table-objects
+    ((conn mysql-conn) table category &optional schema _catalog)
+  "Return TABLE's MySQL indexes or triggers in SCHEMA on CONN for CATEGORY."
+  (clutch-db-mysql--objects conn category table schema))
 
 (cl-defmethod clutch-db-list-objects-async
     ((conn mysql-conn) category callback &optional errback)
