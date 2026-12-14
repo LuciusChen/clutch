@@ -553,7 +553,7 @@ pre-rendered text."
 
 (defun clutch--update-console-buffer-name ()
   "Rename the current query console to reflect its schema state."
-  (when clutch--console-name
+  (when (and clutch--console-name (clutch--query-buffer-p))
     (let ((entry (clutch--schema-status-entry clutch-connection)))
       (rename-buffer
        (clutch--render-console-buffer-name
