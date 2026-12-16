@@ -395,7 +395,7 @@ Without Embark, `C-c C-o` provides the same actions in a `transient` menu.
 
 ## Transient Menus
 
-Requires `transient` (built into Emacs 28.1+). Press `C-c ?` in any Clutch buffer:
+Requires Transient 0.7.0 or newer (included in Emacs 30+). Press `C-c ?` in any Clutch buffer:
 
 - **SQL console:** Connection (including `S` Prepare SSH), Objects (including `v` ER view), Transaction (shown only on transaction-capable connections), Run (execute / export / `E` explain plan), and Tools (REPL, indirect edit, `k` copy agent context).
 - **Redis console:** `C-c ? x` and `C-c C-c` run the current line (semicolons stay part of the Redis command).

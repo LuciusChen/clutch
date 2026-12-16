@@ -5,7 +5,7 @@
 ;; Assisted-by: OpenAI Codex:gpt-5.6-sol, Claude code:fable-5
 ;; Maintainer: Lucius Chen <chenyh572@gmail.com>
 ;; Version: 0.8.5
-;; Package-Requires: ((emacs "29.1") (transient "0.3.7"))
+;; Package-Requires: ((emacs "29.1") (transient "0.7.0"))
 ;; Keywords: comm, data, tools
 ;; URL: https://github.com/LuciusChen/clutch
 ;; This file is part of clutch.

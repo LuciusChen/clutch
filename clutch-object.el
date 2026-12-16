@@ -123,9 +123,6 @@ later call once earlier results are cached.")
 (defvar-local clutch-browser-current-object nil
   "Most recently selected database object for the current buffer.")
 
-(defvar clutch--object-action-entry nil
-  "Object entry currently targeted by `clutch-act-dwim'.")
-
 (defvar clutch--object-dispatch-entry nil
   "Dynamic object entry currently being dispatched via Embark.")
 
@@ -676,7 +673,7 @@ With PICK-TABLE-AT-POINT, preselect an exact table-like match in the picker."
                                (cl-subsetp allowed-types clutch--table-like-types :test #'equal)))
          (current (or clutch--object-dispatch-entry
                       (and (eq transient-current-command 'clutch-object-actions-menu)
-                           clutch--object-action-entry)
+                           (transient-scope))
                       (clutch--buffer-current-object allowed-types)))
          (name (unless current (clutch--object-name-at-point)))
          (lookup (and name (clutch--object-lookup-at-point name table-like-only t)))
@@ -1750,7 +1747,7 @@ When ENTRY is nil, use the current table-like object."
 
 (defun clutch--object-act-backend-action-p (action-id)
   "Return non-nil if ACTION-ID is available for current action target."
-  (let ((entry clutch--object-action-entry)
+  (let ((entry (transient-scope))
         (conn (clutch--object-action-current-connection)))
     (and entry
          conn
@@ -1758,7 +1755,7 @@ When ENTRY is nil, use the current table-like object."
 
 (defun clutch--object-act-document-actions-p ()
   "Return non-nil if any document action is available for action target."
-  (let ((entry clutch--object-action-entry)
+  (let ((entry (transient-scope))
         (conn (clutch--object-action-current-connection)))
     (and entry
          conn
@@ -1779,7 +1776,7 @@ When ENTRY is nil, use the current table-like object."
      :if (lambda () (clutch--object-act-backend-action-p 'compare-definition)))
     ("r" (lambda () (clutch--object-action-label 'er-diagram))
      clutch-er-diagram
-     :if (lambda () (clutch--table-entry-p clutch--object-action-entry)))]
+     :if (lambda () (clutch--table-entry-p (transient-scope))))]
    ["Document"
     :if clutch--object-act-document-actions-p
     ("i" (lambda () (clutch--object-action-label 'index-insight))
@@ -1795,7 +1792,7 @@ When ENTRY is nil, use the current table-like object."
      clutch-object-show-stats
      :inapt-if (lambda () (not (clutch--object-act-backend-action-p 'show-stats))))]
    ["Navigate"
-    :if (lambda () (clutch--object-jump-target-name clutch--object-action-entry))
+    :if (lambda () (clutch--object-jump-target-name (transient-scope)))
     ("j" (lambda () (clutch--object-action-label 'jump-target))
      clutch-object-jump-target)]
    ["Copy"
@@ -1812,9 +1809,8 @@ When ENTRY is nil, use the current table-like object."
   (interactive)
   (let ((entry (or entry
                    (clutch--resolve-object-entry "Object actions for: "))))
-    (setq clutch--object-action-entry entry)
     (clutch--remember-current-object entry)
-    (transient-setup 'clutch-object-actions-menu)))
+    (transient-setup 'clutch-object-actions-menu nil nil :scope entry)))
 
 ;;;###autoload
 (defun clutch-jump (&optional entry)
