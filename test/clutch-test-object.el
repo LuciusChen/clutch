@@ -95,8 +95,8 @@
   "Return the Transient menu for ENTRY on CONN."
   (with-temp-buffer
     (setq-local clutch-connection conn)
-    (let ((clutch--object-action-entry entry))
-      (clutch-test--transient-menu-text 'clutch-object-actions-menu))))
+    (setq-local clutch-browser-current-object entry)
+    (clutch-test--transient-menu-text 'clutch-act-dwim)))
 
 (ert-deftest clutch-test-object-browse-contract ()
   "Object browse should validate entries and insert SELECT in the console."
@@ -293,24 +293,19 @@ The exact-name match only needs entries under the name's prefix."
                   (:label "explicit entry"
                    :entry (:name "ORDERS" :type "TABLE"))))
     (ert-info ((plist-get case :label))
-      (let (setup-command)
-        (with-temp-buffer
-          (setq-local clutch-connection 'fake-conn)
-          (cl-letf (((symbol-function 'clutch--resolve-object-entry)
-                     (lambda (&rest _)
-                       (or (plist-get case :resolved)
-                           (ert-fail "explicit entry should not resolve"))))
-                    ((symbol-function 'transient-setup)
-                     (lambda (command &rest _args)
-                       (setq setup-command command))))
-            (let ((clutch--object-action-entry nil))
-              (if-let* ((entry (plist-get case :entry)))
-                  (clutch-act-dwim entry)
-                (clutch-act-dwim))
-              (should (eq setup-command 'clutch-object-actions-menu))
-              (should (equal clutch--object-action-entry
-                             (or (plist-get case :entry)
-                                 (plist-get case :resolved)))))))))))
+      (with-temp-buffer
+        (setq-local clutch-connection (make-clutch-test-conn))
+        (setq-local clutch-browser-current-object (plist-get case :resolved))
+        (let ((kill-ring nil)
+              (interprogram-cut-function nil))
+          (save-window-excursion
+            (switch-to-buffer (current-buffer))
+            (clutch-act-dwim (plist-get case :entry))
+            (execute-kbd-macro "n"))
+          (should (equal (car kill-ring)
+                         (plist-get (or (plist-get case :entry)
+                                        (plist-get case :resolved))
+                                    :name))))))))
 
 (ert-deftest clutch-test-object-key-is-browseable-but-not-document-action-target ()
   "Redis KEY objects should browse without becoming document collections."
@@ -346,8 +341,7 @@ The exact-name match only needs entries under the name's prefix."
   (require 'mongodb)
   (require 'clutch-mongodb)
   (let ((conn (make-clutch-mongodb-conn :database "shop" :client (make-mongodb-conn)))
-        (entry '(:name "users" :schema "shop" :type "COLLECTION"))
-        (clutch--object-action-entry nil))
+        (entry '(:name "users" :schema "shop" :type "COLLECTION")))
     (with-temp-buffer
       (cl-letf (((symbol-function 'clutch-db-collection-profile)
                  (lambda (_conn _name) "{\"collection\":\"users\"}")))
@@ -1083,10 +1077,12 @@ The exact-name match only needs entries under the name's prefix."
       (with-temp-buffer
         (insert "goods")
         (setq-local clutch-browser-current-object (and (eq source 'buffer) entry))
-        (let ((clutch--object-dispatch-entry (and (eq source 'dispatch) entry))
-              (transient-current-command
-               (and (eq source 'transient) 'clutch-object-actions-menu))
-              (clutch--object-action-entry (and (eq source 'transient) entry)))
+        (let* ((clutch--object-dispatch-entry (and (eq source 'dispatch) entry))
+               (transient-current-command
+                (and (eq source 'transient) 'clutch-object-actions-menu))
+               (transient-current-prefix
+                (and transient-current-command
+                     (transient-prefix :command transient-current-command :scope entry))))
           (cl-letf (((symbol-function 'clutch--object-lookup-at-point)
                      (lambda (&rest _) (ert-fail "Unexpected schema lookup"))))
             (should (equal (clutch--resolve-object-entry "Table: " '("TABLE")) entry))))))))
@@ -1531,15 +1527,19 @@ alone does not bound how long completion blocks."
 
 (ert-deftest clutch-test-resolve-object-entry-scopes-action-target-to-transient ()
   "A closed object menu should not override normal object resolution."
-  (let ((clutch--object-action-entry '(:name "OLD" :type "TABLE")))
-    (cl-letf (((symbol-function 'clutch--buffer-current-object)
-               (lambda (&rest _) '(:name "CURRENT" :type "TABLE"))))
-      (let ((transient-current-command nil))
-        (should (equal (clutch--resolve-object-entry "Test: ")
-                       '(:name "CURRENT" :type "TABLE"))))
-      (let ((transient-current-command 'clutch-object-actions-menu))
-        (should (equal (clutch--resolve-object-entry "Test: ")
-                       '(:name "OLD" :type "TABLE")))))))
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (setq-local clutch-connection (make-clutch-test-conn))
+      (let ((kill-ring nil)
+            (interprogram-cut-function nil)
+            (current '(:name "CURRENT" :type "TABLE")))
+        (clutch-act-dwim '(:name "OLD" :type "TABLE"))
+        (setq clutch-browser-current-object current)
+        (execute-kbd-macro "n")
+        (should (equal (car kill-ring) "OLD"))
+        (setq clutch-browser-current-object current)
+        (should (equal (clutch--resolve-object-entry "Test: ") current))))))
 
 (ert-deftest clutch-test-embark-action-specs-contract ()
   "Embark menus should hide default duplicates unless target actions need them."

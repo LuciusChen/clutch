@@ -15,7 +15,7 @@ Clutch runs queries from ordinary editable buffers, shows results in an interact
 
 ## Quick Start
 
-The fastest way to try Clutch is with SQLite, which uses Emacs 29.1+'s built-in SQLite support and needs no extra package or Java runtime.
+The fastest way to try Clutch is with Emacs’s built-in SQLite support. No separate database driver or Java runtime is needed.
 
 ### 1. Install Clutch
 
@@ -107,7 +107,7 @@ Org-Babel integration lives in the separate [ob-clutch](https://github.com/Luciu
 
 ## Requirements
 
-- Emacs 29.1+
+- Emacs 29.1+ and Transient 0.7.0+ (included in Emacs 30+)
 - MySQL 5.6+ / MariaDB 10.11, PostgreSQL 12+, or SQLite for the native SQL backends (`mysql_old_password` is not supported)
 - Java 17+ for JDBC backends
 - `mongodb.el` or `redis.el` for native MongoDB or Redis
