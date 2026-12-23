@@ -1628,45 +1628,42 @@ table with its schema."
     (clutch-result-next-cell)
     (should (= (get-text-property (point) 'clutch-col-idx) 3))))
 
+(defun clutch-test--highlighted-columns (header)
+  "Return the distinct columns with the active face in HEADER."
+  (delete-dups
+   (cl-loop for pos below (length header)
+            when (memq 'clutch-header-active-face
+                       (ensure-list (get-text-property pos 'face header)))
+            collect (get-text-property pos 'clutch-header-col header))))
+
 (ert-deftest clutch-test-horizontal-paging-moves-point-into-view ()
-  "`]' and `[' should leave point in the first column of the new view.
-Point left behind made the next cell command scroll back to it."
-  (let ((buf (generate-new-buffer " *clutch-paging*"))
-        (clutch-column-padding 1))
-    (unwind-protect
-        (save-window-excursion
-          (set-window-buffer (selected-window) buf)
-          (with-current-buffer buf
-            (clutch-test--init-result-state
-             (list :columns (mapcar (lambda (i) (format "column_%02d" i))
-                                    (number-sequence 1 20))
-                   :rows (list (mapcar (lambda (i) (format "value_%02d" i))
-                                       (number-sequence 1 20)))
-                   :column-widths (make-vector 20 9)
-                   :render t))
-            (cl-flet ((point-column ()
-                        (get-text-property (point) 'clutch-col-idx))
-                      (first-in-view-p ()
-                        (let ((cidx (get-text-property (point) 'clutch-col-idx)))
-                          (and (>= (clutch--column-border-position cidx)
-                                   (window-hscroll))
-                               (or (zerop cidx)
-                                   (< (clutch--column-border-position (1- cidx))
-                                      (window-hscroll)))))))
-              (goto-char (aref clutch--row-start-positions 0))
-              (clutch-result-first-column)
-              (clutch-result-scroll-right)
-              (let ((hscroll (window-hscroll))
-                    (cidx (point-column)))
-                (should (> hscroll 0))
-                (should (first-in-view-p))
-                (clutch-result-next-cell)
-                (should (= (point-column) (1+ cidx)))
-                (should (= (window-hscroll) hscroll))
-                (clutch-result-scroll-left)
-                (should (< (window-hscroll) hscroll))
-                (should (first-in-view-p))))))
-      (kill-buffer buf))))
+  "Paging moves point into view.  TAB moves the highlight without scrolling."
+  (clutch-test--with-result-state-buffer buffer
+      (:columns (mapcar (lambda (i) (format "column_%02d" i)) (number-sequence 1 20))
+       :rows (list (number-sequence 1 20)) :column-widths (make-vector 20 9) :render t)
+    (save-window-excursion
+      (switch-to-buffer buffer)
+      (cl-flet ((highlighted ()
+                  (clutch-test--highlighted-columns (clutch--header-line-with-hscroll)))
+                (first-in-view-p ()
+                  (let ((col (clutch--col-idx-at-point)))
+                    (and (>= (clutch--column-border-position col) (window-hscroll))
+                         (or (zerop col)
+                             (< (clutch--column-border-position (1- col)) (window-hscroll)))))))
+        (clutch-result-first-column)
+        (execute-kbd-macro (kbd "]"))
+        (let ((scroll (window-hscroll))
+              (col (clutch--col-idx-at-point)))
+          (should (> scroll 0))
+          (should (first-in-view-p))
+          (should (equal (highlighted) (list col)))
+          (execute-kbd-macro (kbd "TAB"))
+          (should (= (clutch--col-idx-at-point) (1+ col)))
+          (should (= (window-hscroll) scroll))
+          (should (equal (highlighted) (list (1+ col))))
+          (execute-kbd-macro (kbd "["))
+          (should (< (window-hscroll) scroll))
+          (should (first-in-view-p)))))))
 
 (ert-deftest clutch-test-column-width-commands-throttle-redraws ()
   "Repeated column width commands should update widths before one redraw."
@@ -2755,7 +2752,14 @@ Point left behind made the next cell command scroll back to it."
 (ert-deftest clutch-test-searchable-header-keyboard-search-round-trip ()
   "Typed searches and C-x h leave a header-free buffer with its data selected."
   (clutch-test--with-header-isearch
-    (let ((data (buffer-string)))
+    (let ((data (buffer-string))
+          (transient-mark-mode t))
+      (clutch--goto-cell 0 0)
+      (clutch--sync-result-cursor-ui)
+      (execute-kbd-macro (kbd "C-x h"))
+      (should (use-region-p))
+      (should (equal (buffer-substring (region-beginning) (region-end)) data))
+      (deactivate-mark)
       (clutch--goto-cell 1 0)
       (execute-kbd-macro (kbd "C-r customer_email RET"))
       (should (= (get-text-property (point) 'clutch-col-idx) 1))
@@ -2936,55 +2940,27 @@ still removes the header from the buffer it started in."
     (should (= (point-min) (aref clutch--row-start-positions 0)))))
 
 (ert-deftest clutch-test-searchable-header-highlights-the-column-at-point ()
-  "The real header must mark the column point is in, as the fixed header does."
+  "The search row and the original fixed header track the same column."
   (clutch-test--with-result-state
       (:columns '("id" "customer_email" "n")
        :column-widths [4 20 6] :rows '((1 "alice" 5) (2 "bob" 6)) :render t)
-    (clutch--searchable-header-open)
-    (cl-flet ((marked-columns ()
-                (cl-loop for col below 3
-                         when (let* ((beg (text-property-any
-                                           (point-min) clutch--buffer-header-end
-                                           'clutch-header-col col))
-                                     (end (next-single-property-change
-                                           beg 'clutch-header-col nil
-                                           clutch--buffer-header-end)))
-                                (cl-loop for pos from beg below end
-                                         thereis (memq 'clutch-header-active-face
-                                                       (ensure-list
-                                                        (get-text-property pos 'face)))))
-                         collect col)))
+    (let ((header clutch--header-line-string))
+      (clutch--searchable-header-open)
       (clutch--goto-cell 1 1)
+      (cl-flet ((check-column (col)
+                  (clutch--sync-result-cursor-ui)
+                  (let ((row (buffer-substring (point-min) clutch--buffer-header-end)))
+                    (should (equal (clutch-test--highlighted-columns row) (list col))))))
+        (check-column 1)
+        (dolist (col '(2 0))
+          (goto-char (1+ (text-property-any (point-min) clutch--buffer-header-end
+                                            'clutch-header-col col)))
+          (check-column col)))
+      (should (= (get-text-property (point) 'clutch-header-col) 0))
+      (clutch--searchable-header-close)
       (clutch--sync-result-cursor-ui)
-      (should (equal (marked-columns) '(1)))
-      (dolist (col '(2 0))
-        (goto-char (1+ (text-property-any (point-min) clutch--buffer-header-end
-                                          'clutch-header-col col)))
-        (clutch--sync-result-cursor-ui)
-        (should (equal (marked-columns) (list col))))
-      (should (= (get-text-property (point) 'clutch-header-col) 0)))))
-
-(ert-deftest clutch-test-searchable-header-skips-the-hidden-fixed-header ()
-  "Moving along the real header leaves the hidden fixed header for later."
-  (clutch-test--with-result-state
-      (:columns '("id" "customer_email" "n")
-       :column-widths [4 20 6] :rows '((1 "alice" 5)) :render t)
-    (clutch--searchable-header-open)
-    (let ((rebuilds 0))
-      (advice-add 'clutch--refresh-header-line :before
-                  (lambda () (cl-incf rebuilds)) '((name . count)))
-      (unwind-protect
-          (progn
-            (dolist (col '(0 1 2))
-              (goto-char (1+ (text-property-any (point-min) clutch--buffer-header-end
-                                                'clutch-header-col col)))
-              (clutch--sync-result-cursor-ui))
-            (should (= rebuilds 0))
-            (clutch--searchable-header-close)
-            (clutch--sync-result-cursor-ui)
-            (should (= rebuilds 1))
-            (should (= clutch--header-line-active-col 2)))
-        (advice-remove 'clutch--refresh-header-line 'count)))))
+      (should (eq header clutch--header-line-string))
+      (should (equal (clutch-test--highlighted-columns header) '(0))))))
 
 (ert-deftest clutch-test-searchable-header-shows-the-top-for-header-point ()
   "Point in the real header puts the viewport at the top before redisplay."

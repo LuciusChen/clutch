@@ -86,8 +86,6 @@ evaluates the header on every frame; the crop is recomputed only when one
 of the four inputs changes.")
 (defvar-local clutch--header-line-string nil
   "Full header-line string before hscroll adjustment.")
-(defvar-local clutch--header-line-active-col nil
-  "Active column that `clutch--header-line-string' was built with.")
 (defvar-local clutch--buffer-header-end nil
   "Position after the optional searchable header row, or nil.")
 (defvar-local clutch--header-sort-function nil
@@ -2485,26 +2483,25 @@ keeps the header, and a recursive edit leaves by a non-local exit."
 (advice-add 'isearch-mode :before #'clutch--searchable-header-open)
 (advice-add 'isearch-done :around #'clutch--searchable-header-end-search)
 
-(defun clutch--move-buffer-header-active-column (old new)
-  "Move the active-column face in the real header from column OLD to NEW."
-  (when clutch--buffer-header-end
-    (with-silent-modifications
-      (dolist (change `((,old . nil) (,new . t)))
-        (when-let* ((beg (and (car change)
-                              (text-property-any (point-min)
-                                                 clutch--buffer-header-end
-                                                 'clutch-header-col (car change))))
-                    (end (next-single-property-change
-                          beg 'clutch-header-col nil clutch--buffer-header-end)))
-          (if (cdr change)
-              (add-face-text-property beg end 'clutch-header-active-face 'append)
-            (while (< beg end)
-              (let ((next (next-single-property-change beg 'face nil end)))
-                (put-text-property
-                 beg next 'face
-                 (remq 'clutch-header-active-face
-                       (ensure-list (get-text-property beg 'face))))
-                (setq beg next)))))))))
+(defun clutch--move-header-active-column (old new header)
+  "Move the active face from OLD to NEW in HEADER, or the search row if nil."
+  (let ((start (if header 0 (point-min)))
+        (limit (if header (length header) clutch--buffer-header-end)))
+    (dolist (change `((,old . nil) (,new . t)))
+      (when-let* ((beg (and (car change)
+                            (text-property-any start limit 'clutch-header-col
+                                               (car change) header)))
+                  (end (next-single-property-change beg 'clutch-header-col header limit)))
+        (if (cdr change)
+            (add-face-text-property beg end 'clutch-header-active-face 'append header)
+          (while (< beg end)
+            (let ((next (next-single-property-change beg 'face header end)))
+              (put-text-property
+               beg next 'face
+               (remq 'clutch-header-active-face
+                     (ensure-list (get-text-property beg 'face header)))
+               header)
+              (setq beg next))))))))
 
 (defun clutch--refresh-header-line ()
   "Rebuild the header-line format without touching the table body."
@@ -2514,8 +2511,7 @@ keeps the header, and a recursive edit leaves by a non-local exit."
              (nw (clutch--row-number-digits)))
         (setq clutch--header-line-string
               (clutch--build-header-line visible-cols widths nw
-                                         clutch--header-active-col)
-              clutch--header-line-active-col clutch--header-active-col)
+                                         clutch--header-active-col))
         (setq header-line-format '(:eval (clutch--header-line-display))))
     (setq clutch--header-line-string nil
           header-line-format nil)))
@@ -2600,14 +2596,15 @@ be clamped to the result grid."
         (let ((cidx (or (clutch--col-idx-at-point)
                         (clutch--searchable-header-column))))
           (unless (eql cidx clutch--header-active-col)
-            (let ((old clutch--header-active-col))
-              (setq clutch--header-active-col cidx)
-              (clutch--move-buffer-header-active-column old cidx)))
-          ;; The fixed header is hidden while point is in the real one.
-          (unless (or (eql clutch--header-line-active-col
-                           clutch--header-active-col)
-                      (clutch--searchable-header-column))
-            (clutch--refresh-header-line)))))))
+            ;; Remeasuring the header here can deactivate the region after C-x h.
+            (when clutch--header-line-string
+              (clutch--move-header-active-column
+               clutch--header-active-col cidx clutch--header-line-string))
+            (when clutch--buffer-header-end
+              (with-silent-modifications
+                (clutch--move-header-active-column clutch--header-active-col cidx nil)))
+            (setq clutch--header-active-col cidx
+                  clutch--header-line-crop-cache nil)))))))
 
 (defun clutch--row-idx-at-line ()
   "Return the rendered row index for the current line, or nil.
