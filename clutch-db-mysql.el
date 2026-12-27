@@ -756,15 +756,12 @@ AUTO-COMMIT non-nil enables autocommit; nil enables manual commit."
   ((conn mysql-conn) function)
   "Call FUNCTION atomically in the selected MySQL transaction mode on CONN."
   (clutch-db--translate-library-error mysql-error
-    (if (clutch-db-manual-commit-p conn)
+    (if (clutch-db-batch-in-user-transaction-p conn)
         (clutch-db--call-with-sql-savepoint
          conn function
          (lambda ()
            (unless (mysql-in-transaction-p conn)
              (clutch-db-query conn "START TRANSACTION"))))
-      (when (mysql-in-transaction-p conn)
-        (user-error
-         "Session already has an explicit transaction; switch to Manual mode or finish it before submitting"))
       (clutch-db--call-with-transaction-boundary
        (lambda () (clutch-db-query conn "START TRANSACTION"))
        function

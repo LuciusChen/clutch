@@ -778,15 +778,12 @@ does."
 (cl-defmethod clutch-db-call-with-atomic-batch
     ((conn clutch-db-pg--connection) function)
   "Call FUNCTION atomically in CONN's selected PostgreSQL transaction mode."
-  (if (clutch-db-manual-commit-p conn)
+  (if (clutch-db-batch-in-user-transaction-p conn)
       (clutch-db--call-with-sql-savepoint
        conn function
        (lambda ()
          (unless (clutch-db-pg--tx-open-p conn)
            (clutch-db-query conn "BEGIN"))))
-    (when (clutch-db-pg--tx-open-p conn)
-      (user-error
-       "Session already has an explicit transaction; switch to Manual mode or finish it before submitting"))
     (clutch-db--call-with-transaction-boundary
      (lambda () (clutch-db-query conn "BEGIN"))
      function
@@ -2013,12 +2010,10 @@ its value."
 
 (cl-defmethod clutch-db-call-with-atomic-batch
     ((conn clutch-db-pg--xtdb-connection) _function)
-  "Run a staged batch in a transaction on XTDB CONN.
-Manual mode would run it inside the user's transaction through a
-savepoint, which XTDB lacks, so it is refused there."
-  (when (clutch-db-manual-commit-p conn)
+  "Run a staged batch on XTDB CONN only when it needs no savepoint."
+  (when (clutch-db-batch-in-user-transaction-p conn)
     (user-error
-     "XTDB has no savepoints; switch to Auto mode to submit staged changes"))
+     "XTDB has no savepoints.  Submit in Auto mode outside a transaction"))
   (cl-call-next-method))
 
 (provide 'clutch-db-pg)

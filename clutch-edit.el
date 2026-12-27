@@ -1196,9 +1196,8 @@ When STMTS is nil, build statements from the current staged state."
 (defun clutch-result--submit-mutation-batch
     (insert-statements update-statements delete-statements)
   "Submit INSERT-STATEMENTS, UPDATE-STATEMENTS, and DELETE-STATEMENTS.
-The backend supplies an atomic transaction or savepoint boundary according to
-the current mode.  Return `submitted' in Manual mode and `committed' in Auto
-mode."
+Return `submitted' when the batch is pending in the user's transaction,
+or `committed' when the backend committed the batch."
   (cl-labels
       ((execute-one
         (statement &optional require-single-row)
@@ -1219,11 +1218,13 @@ mode."
            (execute-one statement t))
          (dolist (statement delete-statements)
            (execute-one statement t))))
-    (let ((manual (clutch-db-manual-commit-p clutch-connection)))
+    (let ((user-transaction (clutch-db-batch-in-user-transaction-p clutch-connection)))
       (clutch-db-call-with-atomic-batch clutch-connection #'execute-all)
-      (when manual
-        (clutch--set-tx-dirty clutch-connection))
-      (if manual 'submitted 'committed))))
+      (if user-transaction
+          (progn
+            (clutch--set-tx-dirty clutch-connection)
+            'submitted)
+        'committed))))
 
 ;;;###autoload
 (defun clutch-result-submit ()

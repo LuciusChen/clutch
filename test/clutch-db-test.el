@@ -1656,28 +1656,6 @@ measured time once per loop, and keep the planner's cost otherwise."
                               (error-message-string err))))
     (should (equal (nreverse events) '(open body release recover)))))
 
-(ert-deftest clutch-db-test-native-atomic-batches-preserve-explicit-transactions ()
-  "An Auto submission must not commit a transaction opened explicitly with SQL."
-  (require 'clutch-db-mysql)
-  (require 'clutch-db-pg)
-  (let ((mysql-conn (make-mysql-conn :status-flags #x0003))
-        (pg-conn (clutch-db-test--make-pg-connection :database "test")))
-    (setf (plist-get (clutch-db-pg--connection-client pg-conn)
-                     :transaction-status)
-          'in-transaction)
-    (clutch-db-test--with-pgsql-client
-      (dolist (conn (list mysql-conn pg-conn))
-        (let (executed)
-          (cl-letf (((symbol-function 'clutch-db-query)
-                     (lambda (&rest _) (setq executed t))))
-            (let ((err
-                   (should-error
-                    (clutch-db-call-with-atomic-batch conn #'ignore)
-                    :type 'user-error)))
-              (should (string-match-p "explicit transaction"
-                                      (error-message-string err))))
-            (should-not executed)))))))
-
 (ert-deftest clutch-db-test-native-pg-transaction-control-allows-leading-comments ()
   "Native PostgreSQL should not inject lazy BEGIN before commented transaction control."
   (require 'clutch-db-pg)
