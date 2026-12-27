@@ -1050,19 +1050,29 @@ for deletion."
 
 (ert-deftest clutch-test-sqlite-grid-submit-leaves-console-transaction-open ()
   "A grid delete must not commit the console's uncommitted insert."
-  (clutch-test--with-sqlite-result (conn result)
-      '("CREATE TABLE t (id INTEGER PRIMARY KEY)"
-        "INSERT INTO t VALUES (1)"
-        "BEGIN"
-        "INSERT INTO t VALUES (2)")
-      "SELECT id FROM t ORDER BY id"
-    (clutch--goto-cell 0 0)
-    (should-error (clutch-test--type-keys "d C-c C-c y e s RET") :type 'user-error)
-    (should (equal (clutch-db-result-rows (clutch-db-query conn "SELECT id FROM t ORDER BY id"))
-                   '((1) (2))))
-    (clutch-db-query conn "ROLLBACK")
-    (should (equal (clutch-db-result-rows (clutch-db-query conn "SELECT id FROM t"))
-                   '((1))))))
+  (skip-unless (sqlite-available-p))
+  (ert-with-temp-directory clutch-console-directory
+    (save-window-excursion
+      (clutch-query-sqlite-file (expand-file-name "items.db" clutch-console-directory))
+      (let ((console (current-buffer))
+            (select "SELECT id FROM t ORDER BY id"))
+        (unwind-protect
+            (progn
+              (clutch-test--submit-console-sql
+               "CREATE TABLE t (id INTEGER PRIMARY KEY)" "INSERT INTO t VALUES (1)"
+               "BEGIN" "INSERT INTO t VALUES (2)" select)
+              (with-current-buffer clutch--last-result-buffer
+                (clutch--goto-cell 0 0)
+                (should-error (clutch-test--type-keys "d C-c C-c y e s RET")
+                              :type 'user-error)
+                (clutch-test--type-keys "C-c C-k"))
+              (clutch-test--submit-console-sql select)
+              (with-current-buffer clutch--last-result-buffer
+                (should (equal (mapcar #'car clutch--result-rows) '(1 2))))
+              (clutch-test--submit-console-sql "ROLLBACK" select)
+              (with-current-buffer clutch--last-result-buffer
+                (should (equal (mapcar #'car clutch--result-rows) '(1)))))
+          (kill-buffer console))))))
 
 (ert-deftest clutch-test-submit-refuses-while-a-query-runs ()
   "Submitting staged changes should be refused while a statement runs.

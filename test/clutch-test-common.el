@@ -233,6 +233,14 @@ Driving a Transient menu this way runs its real suffixes and switches."
     (switch-to-buffer (current-buffer))
     (execute-kbd-macro (kbd keys))))
 
+(defun clutch-test--submit-console-sql (&rest statements)
+  "Enter each of STATEMENTS in the current console and press C-c C-c."
+  (dolist (sql statements)
+    (erase-buffer)
+    (insert sql)
+    (clutch-test--type-keys "C-c C-c")
+    (clutch-test--await-queries)))
+
 (defun clutch-test--await-outcome (start)
   "Call START with a continuation and return the value passed to it."
   (let (outcome done)
