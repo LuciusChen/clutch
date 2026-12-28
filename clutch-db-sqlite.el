@@ -37,11 +37,8 @@
 (declare-function sqlite-available-p "sqlite" ())
 (declare-function sqlite-open        "sqlite" (file))
 (declare-function sqlite-close       "sqlite" (db))
-(declare-function sqlite-commit      "sqlite" (db))
 (declare-function sqlite-execute     "sqlite" (db query &optional values))
 (declare-function sqlite-select      "sqlite" (db query &optional values return-type))
-(declare-function sqlite-rollback    "sqlite" (db))
-(declare-function sqlite-transaction "sqlite" (db))
 (declare-function sqlitep            "sqlite" (object))
 
 ;;;; Connection struct
@@ -152,18 +149,13 @@ Leading comments are stripped first: routing a commented SELECT to
 (cl-defmethod clutch-db-call-with-atomic-batch
   ((conn clutch-db-sqlite-conn) function)
   "Call FUNCTION inside a SQLite transaction on CONN."
-  (let ((handle (clutch-db-sqlite-conn-handle conn)))
-    (clutch-db--call-with-transaction-boundary
-     (lambda ()
-       (clutch-db--translate-library-error sqlite-error
-         (sqlite-transaction handle)))
-     function
-     (lambda ()
-       (clutch-db--translate-library-error sqlite-error
-         (sqlite-commit handle)))
-     (lambda ()
-       (clutch-db--translate-library-error sqlite-error
-         (sqlite-rollback handle))))))
+  ;; The SQLite transaction primitives return nil on failure.  Run the SQL
+  ;; directly so the boundary sees the error, including a refused BEGIN.
+  (clutch-db--call-with-transaction-boundary
+   (lambda () (clutch-db-query conn "BEGIN"))
+   function
+   (lambda () (clutch-db-query conn "COMMIT"))
+   (lambda () (clutch-db-query conn "ROLLBACK"))))
 
 ;;;; SQL dialect methods
 

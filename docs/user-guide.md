@@ -82,12 +82,13 @@ On native MySQL, native PostgreSQL, and JDBC connections that support manual com
 
 Staged grid edits follow the active transaction mode:
 
-- **Auto mode:** `C-c C-c` (`clutch-result-submit`) in a result buffer submits and commits the staged `INSERT`/`UPDATE`/`DELETE` batch automatically.
+- **Auto mode:** `C-c C-c` (`clutch-result-submit`) normally submits and commits the staged batch.
+- **Auto mode after `BEGIN` on native MySQL or PostgreSQL:** `C-c C-c` submits grid edits on the same connection inside a savepoint. The header shows `Tx: Auto*`. Run `COMMIT` or `ROLLBACK` in that console to finish both console and grid changes. If a grid statement fails, Clutch rolls back the batch to its savepoint and keeps the edits staged for correction.
 - **Manual mode:** `C-c C-c` wraps the batch in a savepoint inside the current transaction. If a later statement fails, Clutch rolls back only that batch so your earlier work stays intact and you can fix and retry; `C-c C-m` commits the outer transaction and `C-c C-u` rolls it back. Drivers without savepoint support (such as DuckDB JDBC) reject Manual-mode staged submission; switch to Auto mode first.
 
 Backend notes:
 
-- **SQLite** has no interactive transaction toggle (the header omits `Tx`).
+- **SQLite** has no interactive transaction toggle (the header omits `Tx`). If you opened a transaction with `BEGIN`, run `COMMIT` or `ROLLBACK` in the console before submitting grid edits.
 - **Native MySQL** toggles the server session's autocommit directly. **Native PostgreSQL** uses a client-managed manual mode that sends `BEGIN` lazily on the first foreground statement (transactional DDL also counts as uncommitted work).
 - **Server-reported open transactions:** On native MySQL, PostgreSQL, and XTDB, Clutch follows the server's transaction flag even in Auto mode. Typing `BEGIN` followed by a write shows `Tx: Auto*` and warns before closing; end it with `COMMIT`/`ROLLBACK` or press `C-c C-a` to switch to Manual mode while keeping the open transaction.
 - **Uncertain state (`Tx: Uncertain`):** If batch recovery fails or a `COMMIT` finishes with an unknown outcome, Clutch blocks further queries, commits, and mode toggles until you run `C-c C-u` (rollback) or reconnect. Always verify the database state before retrying after an uncertain commit.

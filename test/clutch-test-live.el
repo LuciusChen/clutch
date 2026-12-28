@@ -4263,6 +4263,59 @@ mode keeps such a transaction open for `clutch-commit' to end."
           (ignore-errors
             (clutch-db-query admin (format "DROP TABLE IF EXISTS %s" table))))))))
 
+(ert-deftest clutch-test-live-grid-joins-transaction-begun-in-auto-mode ()
+  "Only the console's ROLLBACK or COMMIT should finish both writes."
+  :tags '(:clutch-live)
+  (skip-unless (memq clutch-test-backend '(mysql pg)))
+  (clutch-test--with-conn observer
+    (let* ((table (format "clutch_grid_tx_%d" (emacs-pid)))
+           (select (format "SELECT id FROM %s ORDER BY id" table))
+           (insert-sql (format "INSERT INTO %s VALUES (2)" table))
+           (params (append (list :backend clutch-test-backend)
+                           (clutch-test--live-connect-params)))
+           (clutch-console-directory (make-temp-file "clutch-console-" t))
+           console)
+      (cl-labels
+          ((ids (conn)
+             (clutch-test--live-row-ids (clutch-test--server-rows conn select)))
+           (state () (plist-get clutch--connection-render-state :transaction-state))
+           (delete-first-row ()
+             (let ((session (clutch-test--server-session-id clutch-connection)))
+               (with-current-buffer clutch--last-result-buffer
+                 (clutch--goto-cell 0 0)
+                 (clutch-test--type-keys "d C-c C-c y e s RET")
+                 (clutch-test--await-queries)
+                 (should (equal (clutch-test--server-session-id clutch-connection)
+                                session))))
+             (should (eq (state) 'auto-dirty))
+             (should (equal (ids observer) '(1)))))
+        (clutch-db-query observer (format "CREATE TABLE %s (id INT PRIMARY KEY)" table))
+        (unwind-protect
+            (progn
+              (clutch-db-query observer (format "INSERT INTO %s VALUES (1)" table))
+              (setq console (clutch-test--open-live-console params))
+              (with-current-buffer console
+                (clutch-test--submit-console-sql "BEGIN" insert-sql select)
+                (delete-first-row)
+                (should (equal (ids clutch-connection) '(2)))
+                (clutch-test--submit-console-sql "ROLLBACK")
+                (should (eq (state) 'auto))
+                (should (equal (ids observer) '(1)))
+                ;; The grid can also make the first write after BEGIN.
+                (clutch-test--submit-console-sql "BEGIN" select)
+                (delete-first-row)
+                (clutch-test--submit-console-sql insert-sql)
+                (should (equal (ids clutch-connection) '(2)))
+                (should (equal (ids observer) '(1)))
+                (clutch-test--submit-console-sql "COMMIT")
+                (should (eq (state) 'auto))
+                (should (equal (ids observer) '(2)))))
+          (when (buffer-live-p console)
+            (with-current-buffer console (clutch--do-disconnect clutch-connection))
+            (kill-buffer console))
+          (delete-directory clutch-console-directory t)
+          (clutch-db-query observer (format "DROP TABLE %s" table)))))))
+
 (ert-deftest clutch-test-live-mysql-ddl-that-commits-nothing-keeps-work-known ()
   "A MySQL CREATE TEMPORARY TABLE should keep the work before it known.
 Clutch took every DDL for one that commits, as most MySQL DDL does, so in

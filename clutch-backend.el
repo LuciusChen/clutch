@@ -1680,6 +1680,13 @@ The report came with the reply to the last statement that succeeded.
 Return `unknown' when the backend cannot tell."
   (:method ((_conn t)) 'unknown))
 
+(defun clutch-db-batch-in-user-transaction-p (conn)
+  "Return non-nil if the user controls when a batch on CONN commits.
+Manual mode can start a transaction lazily.  In Auto mode, BEGIN can
+open one before the first write, while the session still looks clean."
+  (or (clutch-db-manual-commit-p conn)
+      (eq (clutch-db-transaction-open-p conn) t)))
+
 (cl-defgeneric clutch-db-commit (conn)
   "Finish the current transaction on CONN.
 Return `rolled-back' when the backend had to roll back an already failed
@@ -1797,9 +1804,9 @@ outer transaction open without committing user work."
 
 (cl-defgeneric clutch-db-call-with-atomic-batch (conn function)
   "Call zero-argument FUNCTION as one atomic mutation batch on CONN.
-In Auto mode, use a backend-owned transaction and commit all work when FUNCTION
-returns.  In Manual mode, use a savepoint inside the user-owned transaction and
-leave that outer transaction uncommitted.  In either mode, roll back all work
+In Manual mode or a server-reported open transaction, use a savepoint
+and leave the outer transaction uncommitted.  Otherwise, start a transaction
+and commit it when FUNCTION returns.  In either case, roll back all work
 performed by FUNCTION when it signals and preserve the selected transaction
 mode.  A backend that cannot restore its original session mode after a known
 outcome may signal `clutch-db-session-restore-error' with an `:outcome' of

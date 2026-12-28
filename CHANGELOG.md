@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- In Auto mode on native MySQL and PostgreSQL, grid edits now join a transaction opened with `BEGIN` on the same connection. Run `COMMIT` or `ROLLBACK` in the console to finish all changes together.
+
+### Fixed
+
+- SQLite now rejects grid submission during an open console transaction, preventing an unintended commit of pending console changes.
+
 ## 0.8.5 - 2026-12-12
 
 ### Changed
