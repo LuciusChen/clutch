@@ -540,27 +540,24 @@ PragmataPro does, shifting the rest of that row."
 It should explain an ended session and work on a lost one."
   (require 'mongodb)
   (require 'clutch-mongodb)
-  (let ((lost (make-clutch-mongodb-conn
-               :client (make-mongodb-conn :closed t) :database "test"))
-        (id (mongodb-object-id "6655aa112233445566778899"))
-        (joined (mongodb-datetime 1783499415123))
-        kill-ring
-        kill-ring-yank-pointer)
+  (let* ((lost (make-clutch-mongodb-conn
+                :client (make-mongodb-conn :closed t) :database "test"))
+         (result (clutch-mongodb--result-from-docs
+                  lost
+                  `((("_id" . ,(mongodb-object-id "6655aa112233445566778899"))
+                     ("name" . "Ann") ("joined" . ,(mongodb-datetime 1783499415123)))
+                    (("_id" . 7) ("name" . "Bob")
+                     ("credit" . ,(mongodb-decimal128 "129.50"))))))
+         (columns (clutch-db-result-columns result))
+         kill-ring
+         kill-ring-yank-pointer)
     (clutch-test--with-result-state
         (:connection nil
          :connection-params '(:backend mongodb)
          :source-table "users"
-         :columns '("_id" "name" "joined" "clutch__document")
-         :column-defs '((:name "_id" :type-category text)
-                        (:name "name" :type-category text)
-                        (:name "joined" :type-category text)
-                        (:name "clutch__document"
-                         :type-category json
-                         :hidden t
-                         :document-source t))
-         :rows (list (list id "Ann" joined
-                           (mongodb-document
-                            `(("_id" . ,id) ("name" . "Ann") ("joined" . ,joined)))))
+         :columns (mapcar (lambda (col) (plist-get col :name)) columns)
+         :column-defs columns
+         :rows (clutch-db-result-rows result)
          :render t)
       (ert-info ("ended session")
         (let ((err (should-error
@@ -575,8 +572,9 @@ It should explain an ended session and work on a lost one."
                        (concat "db.getCollection(\"users\").insertOne("
                                "{\"_id\":ObjectId(\"6655aa112233445566778899\"),\"name\":\"Ann\","
                                "\"joined\":ISODate(\"2026-07-08T08:30:15.123Z\")});"))))
-      ;; The snippet names the collection, the document and only the
-      ;; selected field.
+      (ert-info ("replacing a document must not turn a decimal into an object")
+        (should-error (clutch-result-copy 'document-replace-one '((1) 1))
+                      :type 'user-error))
       (ert-info ("update the selected field")
         (clutch-test--select-cells '(0 1))
         (clutch-result-copy 'document-update-one-set)

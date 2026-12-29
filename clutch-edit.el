@@ -190,16 +190,16 @@ where the result's query ran."
     (clutch-result-edit--set-special-value nil)
     (setq-local clutch-result-edit--error-message nil)))
 
+(defun clutch-result--boolean-values (detail)
+  "Return the boolean literals accepted by column DETAIL, or nil."
+  (pcase (downcase (or (plist-get detail :type) ""))
+    ((or "boolean" "bool") '("true" "false"))
+    ((or "tinyint(1)" "bit(1)") '("0" "1"))))
+
 (defun clutch-result--field-candidates-from-detail (detail)
   "Return completion candidates derived from column DETAIL, or nil."
-  (let ((type (downcase (or (plist-get detail :type) ""))))
-    (or (clutch-result-insert--enum-candidates type)
-        (cond
-         ((member type '("boolean" "bool"))
-          '("true" "false"))
-         ((member type '("tinyint(1)" "bit(1)"))
-          '("0" "1"))
-         (t nil)))))
+  (or (clutch-result--boolean-values detail)
+      (clutch-result-insert--enum-candidates (downcase (or (plist-get detail :type) "")))))
 
 (defun clutch-result--field-json-p (col-def detail)
   "Return non-nil when COL-DEF/DETAIL describe a JSON field."
@@ -290,8 +290,7 @@ name must match DETAILS exactly."
          tags)
     (when (clutch-result-insert--enum-candidates type)
       (push "enum" tags))
-    (when (or (member type '("boolean" "bool"))
-              (member type '("tinyint(1)" "bit(1)")))
+    (when (clutch-result--boolean-values detail)
       (push "bool" tags))
     (when (clutch-result--field-json-p col-def detail)
       (push "json" tags))
@@ -318,22 +317,20 @@ name must match DETAILS exactly."
   (clutch-result--field-json-p clutch-result-edit--column-def
                                clutch-result-edit--column-detail))
 
-(defun clutch-result-edit--json-text-p (text)
-  "Return non-nil when TEXT is a JSON object or array string."
-  (and (clutch--json-like-string-p text)
+(defun clutch-result-edit--parse-json-text (text)
+  "Return the JSON object or array in TEXT, or nil."
+  (and (stringp text)
+       (clutch--json-like-string-p (string-trim-left text))
        (condition-case nil
-           (progn
-             (ignore (json-parse-string text))
-             t)
-         (error nil))))
+           (json-parse-string text)
+         (json-error nil))))
 
 (defun clutch-result-edit--json-editor-available-p ()
   "Return non-nil when the current edit buffer can use the JSON editor."
   (and (not clutch-result-edit--special-value)
        (or (clutch-result-edit--json-p)
-           (clutch-result-edit--json-text-p
-            (string-trim
-             (buffer-substring-no-properties (point-min) (point-max)))))))
+           (clutch-result-edit--parse-json-text
+            (buffer-substring-no-properties (point-min) (point-max))))))
 
 (defun clutch--field-placeholder-overlay (pos label)
   "Display LABEL at POS without inserting it in the editable value."
@@ -372,9 +369,17 @@ not part of the buffer text."
   "Return the current edit buffer's comparable value state."
   (let ((text (buffer-substring-no-properties (point-min) (point-max))))
     (cons clutch-result-edit--special-value
-          (if (memq (plist-get clutch-result-edit--column-def :type-category) '(text blob))
+          (if (and (memq (plist-get clutch-result-edit--column-def :type-category) '(text blob))
+                   (not (clutch-result--boolean-values clutch-result-edit--column-detail)))
               text
             (string-trim-right text)))))
+
+(defun clutch-result-edit--same-state-p (saved original)
+  "Compare SAVED with ORIGINAL, whether it was a draft or a stored cell.
+The JSON editor returns compact JSON even for text and BLOB cells."
+  (or (equal saved original)
+      (when-let* ((json (clutch-result-edit--parse-json-text (cdr original))))
+        (equal (cdr saved) (clutch--json-serialize-text json)))))
 
 (defun clutch-result-edit--null-available-p ()
   "Return non-nil when the current column accepts database NULL."
@@ -602,18 +607,17 @@ With WHOLE-EDIT-P, save or cancel the parent cell edit as well."
   (unless (clutch-result-edit--json-editor-available-p)
     (user-error "Column %s is not JSON and current text is not a JSON object or array"
                 clutch-result-edit--column-name))
-  (let ((initial (clutch-result--json-normalize-string
-                  (string-trim (buffer-substring-no-properties (point-min) (point-max)))
-                  clutch-result-edit--column-name)))
-    (clutch--open-json-sub-editor
-     (format "*clutch-edit-json: %s*" clutch-result-edit--column-name)
-     initial clutch-result-edit--column-name
-     (lambda (value)
-       (unless (equal initial value)
-         (erase-buffer)
-         (insert value)
-         (goto-char (point-min))))
-     whole-edit-p)))
+  (clutch--open-json-sub-editor
+   (format "*clutch-edit-json: %s*" clutch-result-edit--column-name)
+   (clutch-result--json-normalize-string
+    (string-trim (buffer-substring-no-properties (point-min) (point-max)))
+    clutch-result-edit--column-name)
+   clutch-result-edit--column-name
+   (lambda (value)
+     (erase-buffer)
+     (insert value)
+     (goto-char (point-min)))
+   whole-edit-p))
 
 ;;;###autoload
 (defun clutch-result-edit-json-finish ()
@@ -798,7 +802,8 @@ When saving from JSON-EDITOR, close both editors after staging succeeds."
             ('null nil)
             ('default clutch--cell-default-placeholder)
             (_ (cdr new-state))))
-         (changed (not (equal new-state clutch-result-edit--initial-value-state)))
+         (changed (not (clutch-result-edit--same-state-p
+                        new-state clutch-result-edit--initial-value-state)))
          (cb clutch-result--edit-callback)
          (return-buf clutch-result-edit--return-buffer)
          (result-buf clutch-result--edit-result-buffer)
@@ -882,7 +887,7 @@ Refresh the affected row and footer in place when possible."
     (when (and draft-current-p (not (funcall draft-current-p)))
       (user-error "The field's draft changed; reopen the edit buffer"))
     ;; Each replacement has its own identity, including an edit back to the same value.
-    (cond ((equal new-state original-state)
+    (cond ((clutch-result-edit--same-state-p new-state original-state)
            (setq clutch--pending-edits (delq (car slot) clutch--pending-edits)))
           (slot (setcar slot (cons key new-value)))
           (t (push (cons key new-value) clutch--pending-edits))))
@@ -2239,19 +2244,17 @@ Omit untouched blank fields; retain explicit empty strings and SQL NULL."
   (when (and detail value)
     (let* ((type-category (plist-get col-def :type-category))
            (type (downcase (or (plist-get detail :type) "")))
-           (enum-candidates (clutch-result-insert--enum-candidates type)))
+           (enum-candidates (clutch-result-insert--enum-candidates type))
+           (booleans (clutch-result--boolean-values detail)))
       (cond
        (enum-candidates
         (unless (member value enum-candidates)
           (user-error "Field %s must be one of: %s"
                       field-name
                       (string-join enum-candidates ", "))))
-       ((member type '("boolean" "bool"))
-        (unless (member (downcase value) '("true" "false"))
-          (user-error "Field %s expects true/false" field-name)))
-       ((member type '("tinyint(1)" "bit(1)"))
-        (unless (member value '("0" "1"))
-          (user-error "Field %s expects 0/1" field-name)))
+       (booleans
+        (unless (member (downcase value) booleans)
+          (user-error "Field %s expects %s" field-name (string-join booleans "/"))))
        ((and (eq type-category 'numeric)
              (not (clutch-result-insert--valid-numeric-value-p value)))
         (user-error "Field %s expects a numeric value" field-name))

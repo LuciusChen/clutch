@@ -1073,7 +1073,7 @@ display them in their Extended JSON spelling."
     pairs))
 
 (defun clutch-mongodb--mql-literal (value)
-  "Write VALUE for an executable helper, preserving BSON IDs and dates."
+  "Write VALUE as MQL, rejecting BSON types without a matching literal."
   (cond
    ((mongodb-object-id-p value)
     (format "ObjectId(%s)" (json-encode (mongodb-object-id-hex value))))
@@ -1089,12 +1089,18 @@ display them in their Extended JSON spelling."
             "}"))
    ((or (vectorp value) (consp value))
     (concat "[" (mapconcat #'clutch-mongodb--mql-literal value ",") "]"))
-   (t (clutch-mongodb--json-encode-text value))))
+   ;; Extended JSON is for display.  In a command it would write an object.
+   (t
+    (condition-case nil
+        (clutch--json-serialize-text (or value :null))
+      (clutch-db-error
+       (user-error "Cannot preserve BSON type %s in a MongoDB command"
+                   (clutch-mongodb--value-type-name value)))))))
 
 (defun clutch-mongodb--helper-call (collection method args)
   "Return MongoDB helper text for COLLECTION METHOD and ARGS."
   (format "db.getCollection(%s).%s(%s);"
-          (clutch-mongodb--json-encode-text collection)
+          (json-encode collection)
           method
           (mapconcat #'clutch-mongodb--mql-literal args ", ")))
 
