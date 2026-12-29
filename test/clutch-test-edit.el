@@ -746,10 +746,11 @@ replace the staged rows."
                     ("^owner[ ]*: Bob, Jr\\.$"
                      "^severity[ ]+\\[enum required\\]: high$")
                     nil)
-                   ("TSV rows" "owner\tseverity\nbob\thigh\nann\tlow\n" nil
+                   ("TSV rows" "owner\tseverity\nbob\thigh\n\"\"\thigh\n\tlow\n" nil
                     ("^severity[ ]+\\[enum required\\]: $")
                     ((("owner" . "bob") ("severity" . "high"))
-                     (("owner" . "ann") ("severity" . "low"))))
+                     (("owner" . "") ("severity" . "high"))
+                     (("severity" . "low"))))
                    ("invalid TSV keeps valid form input" "severity\nhigh\nunknown" invalid
                     ("^severity[ ]+\\[enum required\\]: low$") nil)
                    ("TSV rows while a query runs"
@@ -1874,7 +1875,7 @@ from closing."
 (ert-deftest clutch-test-clone-preserves-qualified-relation-and-values ()
   "Clone/import/stage/execute preserves the source schema and submitted values."
   (dolist (value '("NULL" "null" "" nil))
-    (dolist (import '(nil "label\nreplacement\n"))
+    (dolist (import '(nil "label\n\"\"\n"))
       (ert-info ((format "value %S, import %S" value import))
         (clutch-test--with-sqlite-result (conn result)
             (list "ATTACH DATABASE ':memory:' AS other"
@@ -1896,7 +1897,7 @@ from closing."
                     (clutch-result-submit))
                   (should (equal (clutch-db-result-rows
                                   (clutch-db-query conn "SELECT payload, label, \"NULL\" FROM other.audit ORDER BY id"))
-                                 (list (list value nil "kept") (list (if import "replacement" value) nil "kept"))))
+                                 (list (list value nil "kept") (list (if import "" value) nil "kept"))))
                   (should-not (clutch-db-result-rows
                                (clutch-db-query conn "SELECT * FROM main.audit"))))
               (when (buffer-live-p insert-buf)

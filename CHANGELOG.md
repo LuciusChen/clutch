@@ -9,6 +9,7 @@
 ### Fixed
 
 - SQLite now rejects grid submission during an open console transaction, preventing an unintended commit of pending console changes.
+- CSV and TSV imports preserve quoted empty strings (`""`) and omit unquoted empty fields.
 
 ## 0.8.5 - 2026-12-12
 

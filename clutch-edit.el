@@ -1415,13 +1415,11 @@ Use \\[clutch-result-submit] in the result buffer to submit."
            :key (lambda (field) (plist-get field :name))
            :test #'string=))
 
-(defun clutch-result-insert--set-field-prop (field prop value)
-  "Store VALUE for PROP on structured FIELD in canonical field state."
-  (setf (plist-get field prop) value)
-  (when (eq prop :value)
-    (setf (plist-get field :special-value) nil
-          (plist-get field :provided) (not (string-empty-p value))))
-  value)
+(defun clutch-result-insert--set-field-value (field value)
+  "Set FIELD to the string VALUE, or omit it when VALUE is nil."
+  (setf (plist-get field :value) (or value "")
+        (plist-get field :provided) (not (null value))
+        (plist-get field :special-value) nil))
 
 (defun clutch-result-insert--refresh-field-placeholder (field)
   "Display explicit special state for FIELD without changing its text."
@@ -1498,8 +1496,8 @@ Use \\[clutch-result-submit] in the result buffer to submit."
   "Clear inline validation state for structured FIELD."
   (when-let* ((ov (plist-get field :error-overlay)))
     (delete-overlay ov))
-  (clutch-result-insert--set-field-prop field :error-overlay nil)
-  (clutch-result-insert--set-field-prop field :error-message nil))
+  (setf (plist-get field :error-overlay) nil
+        (plist-get field :error-message) nil))
 
 (defun clutch-result-insert--short-error-message (message)
   "Return a compact inline summary for validation MESSAGE."
@@ -1532,8 +1530,8 @@ Use \\[clutch-result-submit] in the result buffer to submit."
       (when (< beg end)
         (overlay-put ov 'priority 100)
         (overlay-put ov 'evaporate t))
-      (clutch-result-insert--set-field-prop field :error-overlay ov)
-      (clutch-result-insert--set-field-prop field :error-message message))))
+      (setf (plist-get field :error-overlay) ov
+            (plist-get field :error-message) message))))
 
 (defun clutch-result-insert--field-validation-message (field)
   "Return a validation message for structured FIELD, or nil."
@@ -1570,8 +1568,9 @@ Use \\[clutch-result-submit] in the result buffer to submit."
   "Update the insert field containing the edit at BEG."
   (when-let* ((field (clutch-result-insert--field-state-at-position beg))
               (bounds (clutch-result-insert--field-value-bounds field)))
-    (clutch-result-insert--set-field-prop
-     field :value (buffer-substring-no-properties (car bounds) (cdr bounds)))
+    (clutch-result-insert--set-field-value
+     field (when (< (car bounds) (cdr bounds))
+             (buffer-substring-no-properties (car bounds) (cdr bounds))))
     (clutch-result-insert--refresh-field-placeholder field)
     (clutch-result-insert--schedule-field-validation field)))
 
@@ -2023,93 +2022,49 @@ once the connection moved from where the result's query ran."
 
 (defun clutch-result-insert--parse-delimited-text (text)
   "Parse delimited TEXT as TSV or CSV.
-Returns a cons cell (DELIMITER . ROWS), where DELIMITER is a character and
-ROWS is a list of string lists."
+Return (DELIMITER . ROWS).  Each cell is a string, including quoted empty
+strings, or nil for an unquoted empty field."
   (let ((delim (if (string-match-p "\t" text) ?\t ?,))
-        (rows nil)
-        (row nil)
-        (field nil)
-        (quoted nil)
+        rows row field field-quoted in-quotes
         (i 0)
         (len (length text)))
-    (while (< i len)
-      (let ((ch (aref text i)))
+    ;; End of input closes the last row just like a newline.
+    (while (<= i len)
+      (let ((ch (if (= i len) ?\n (aref text i))))
         (cond
-         (quoted
-          (cond
-           ((eq ch ?\")
-            (if (and (< (1+ i) len)
-                     (eq (aref text (1+ i)) ?\"))
-                (progn
-                  (push ?\" field)
-                  (setq i (1+ i)))
-              (setq quoted nil)))
-           (t
-            (push ch field))))
          ((eq ch ?\")
-          (setq quoted t))
-         ((eq ch delim)
-          (push (concat (nreverse field)) row)
-          (setq field nil))
-         ((eq ch ?\r))
-         ((eq ch ?\n)
-          (push (concat (nreverse field)) row)
-          (push (nreverse row) rows)
-          (setq field nil
-                row nil))
-         (t
-          (push ch field))))
+          (if (and in-quotes (< (1+ i) len) (eq (aref text (1+ i)) ?\"))
+              (progn (push ?\" field) (setq i (1+ i)))
+            (setq field-quoted t in-quotes (not in-quotes))))
+         (in-quotes (push ch field))
+         ((or (eq ch delim) (eq ch ?\n))
+          (push (and (or field field-quoted) (concat (nreverse field))) row)
+          (setq field nil field-quoted nil)
+          (when (eq ch ?\n)
+            (when (cl-some #'stringp row)
+              (push (nreverse row) rows))
+            (setq row nil)))
+         ((not (eq ch ?\r)) (push ch field))))
       (setq i (1+ i)))
-    (when quoted
+    (when in-quotes
       (user-error "Import text has an unterminated quoted field"))
-    (push (concat (nreverse field)) row)
-    (push (nreverse row) rows)
-    (cons delim
-          (cl-remove-if
-           (lambda (cells)
-             (cl-every #'string-empty-p cells))
-           (nreverse rows)))))
-
-(defun clutch-result-insert--header-row-p (row row-count)
-  "Return non-nil for ROW as a column-name header among ROW-COUNT rows."
-  (let ((all-cols (clutch-result-insert--all-column-names)))
-    (and (> row-count 1)
-         row
-         (cl-every (lambda (cell) (member cell all-cols)) row)
-         (= (length row)
-            (length (cl-remove-duplicates row :test #'string=))))))
+    (cons delim (nreverse rows))))
 
 (defun clutch-result-insert--import-target-columns (rows)
   "Return (COLUMNS . DATA-ROWS) for imported ROWS."
-  (let* ((row-count (length rows))
-         (header (car rows))
-         (columns (if (clutch-result-insert--header-row-p header row-count)
-                      header
-                    (clutch-result-insert--all-column-names)))
-         (data-rows (if (clutch-result-insert--header-row-p header row-count)
-                        (cdr rows)
-                      rows)))
-    (unless data-rows
+  (let ((columns (clutch-result-insert--all-column-names))
+        (header (car rows)))
+    (when (and (cdr rows)
+               (cl-every (lambda (cell) (member cell columns)) header)
+               (= (length header) (length (cl-remove-duplicates header :test #'string=))))
+      (setq columns (pop rows)))
+    (unless rows
       (user-error "Import text contains no data rows"))
-    (dolist (row data-rows)
+    (dolist (row rows)
       (when (> (length row) (length columns))
         (user-error "Import row has %d values but only %d target columns"
                     (length row) (length columns))))
-    (cons columns data-rows)))
-
-(defun clutch-result-insert--fields-from-import-row (columns values)
-  "Return staged insert fields mapping COLUMNS to VALUES."
-  (cl-loop for col in columns
-           for value in values
-           unless (string-empty-p value)
-           collect (cons col value)))
-
-(defun clutch-result-insert--clear-fields ()
-  "Reset all canonical insert values to empty strings."
-  (dolist (field clutch-result-insert--fields)
-    (setf (plist-get field :value) ""
-          (plist-get field :provided) nil
-          (plist-get field :special-value) nil)))
+    (cons columns rows)))
 
 (defun clutch-result-insert--stage-imported-rows (rows)
   "Stage imported ROWS as INSERT operations in the parent result buffer."
@@ -2140,7 +2095,7 @@ immediately."
       (cl-loop for col in columns
                for value in (car data-rows)
                for field = (clutch-result-insert--field-state col)
-               when field do (clutch-result-insert--set-field-prop field :value value))
+               do (clutch-result-insert--set-field-value field value))
       (clutch-result-insert--populate-buffer)
       (message "Imported %s row from %s into the insert form"
                (clutch--message-count 1)
@@ -2149,15 +2104,15 @@ immediately."
      (clutch-result-insert--pending-entry
       (user-error "Cannot bulk import multiple rows while editing a staged insert"))
      (t
-      (let ((field-rows (mapcar (lambda (row)
-                                  (clutch-result-insert--fields-from-import-row
-                                   columns row))
-                                data-rows)))
-        (when (memq nil field-rows)
-          (user-error "Cannot stage an empty imported row"))
+      (let ((field-rows
+             (cl-loop for row in data-rows
+                      collect (cl-loop for col in columns
+                                       for value in row
+                                       when value collect (cons col value)))))
         (clutch-result-insert--stage-imported-rows
          (mapcar #'clutch-result-insert--validated-source-fields field-rows))
-        (clutch-result-insert--clear-fields)
+        (dolist (field clutch-result-insert--fields)
+          (clutch-result-insert--set-field-value field nil))
         (clutch-result-insert--populate-buffer)
         (message "%s rows staged from %s import — C-c C-c to submit%s"
                  (clutch--message-count row-count)
@@ -2170,8 +2125,7 @@ Omit untouched blank fields; retain explicit empty strings and SQL NULL."
   (cl-loop for field in clutch-result-insert--fields
            for col = (plist-get field :name)
            for value = (clutch-result-insert--field-value field)
-           when (or (plist-get field :provided)
-                    (not (string-empty-p value)))
+           when (plist-get field :provided)
            collect (cons col (unless (eq (plist-get field :special-value) 'null)
                                value))))
 

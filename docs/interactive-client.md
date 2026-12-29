@@ -194,7 +194,9 @@ Table and column names match case-insensitively. Use `clutch-unregister-column-d
 | `C-c C-c` | Stage new row / update staged insert |
 | `C-c C-k` | Cancel |
 
-Untouched blank fields are omitted so server defaults and triggers apply. Invalid inputs are marked inline while typing; staging jumps to the first invalid field. `C-c C-y` prefills the form for one imported row or stages multiple rows directly (matching by header name when present, or positionally otherwise). Multiline pastes are preserved. Opening and cancelling a JSON sub-editor leaves the parent field untouched.
+Untouched blank fields are omitted so server defaults and triggers apply. Invalid inputs are marked inline while typing. Staging jumps to the first invalid field. Opening and cancelling a JSON sub-editor leaves the parent field untouched.
+
+`C-c C-y` prefills the form for one imported row or stages multiple rows directly. It matches fields by header name when present, otherwise by position. It preserves multiline values and imports `""` as an empty string. Unquoted empty fields are omitted so column defaults apply.
 
 ![Insert buffer with aligned labels, inline metadata tags, and the value column focused.](screenshots/insert-buffer-basic.png)
 
