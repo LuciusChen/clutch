@@ -12,6 +12,7 @@
 - Copied MongoDB commands preserve object IDs and dates. Copying stops if a command would change a BSON type.
 - A timed-out MySQL statement no longer opens a cancellation connection when the driver already closed the session.
 - SQLite now rejects grid submission during an open console transaction, preventing an unintended commit of pending console changes.
+- CSV and TSV imports preserve quoted empty strings (`""`) and omit unquoted empty fields.
 
 ## 0.8.5 - 2026-12-12
 
