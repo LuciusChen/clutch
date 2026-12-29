@@ -80,7 +80,7 @@ the edit buffer behind it is killed with it."
                        '(("seed") ("B\nsecond ↵ line\nedited") ("C"))))))))
 
 (ert-deftest clutch-test-edit-cell-shows-metadata-and-completion-hints ()
-  "Edit buffer should expose enum metadata and completion affordances."
+  "Show enum choices and stage a pasted choice without its final newline."
   (clutch-test--with-open-edit-cell (buf result-buf)
       (:connection (make-clutch-test-conn :table "shipping_incidents" :backend 'mysql
                                           :columns '((:name "severity"
@@ -93,7 +93,8 @@ the edit buffer behind it is killed with it."
        :row-identity
        (clutch-test--primary-row-identity "shipping_incidents" '("severity") '(0)))
       '(0 0)
-    (with-current-buffer buf
+    (save-window-excursion
+      (switch-to-buffer buf)
       (should (string-match-p "\\[enum\\]" (format "%s" header-line-format)))
       (should (string-match-p "Set NULL.*Set DEFAULT"
                               (format "%s" header-line-format)))
@@ -103,7 +104,12 @@ the edit buffer behind it is killed with it."
                    (clutch-result-edit-completion-at-point)))
         (should (= beg (point-min)))
         (should (= end (point-max)))
-        (should (equal candidates '("low" "medium" "high")))))))
+        (should (equal candidates '("low" "medium" "high"))))
+      (erase-buffer)
+      (insert "high\n")
+      (clutch-result-edit-finish)
+      (with-current-buffer result-buf
+        (should (equal (cdar clutch--pending-edits) "high"))))))
 
 (ert-deftest clutch-test-jdbc-blob-encoding-survives-complete-edit-path ()
   "JDBC BLOB encoding should survive normalization, editing, staging, and wire."

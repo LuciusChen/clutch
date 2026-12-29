@@ -370,7 +370,7 @@ not part of the buffer text."
   (let ((text (buffer-substring-no-properties (point-min) (point-max))))
     (cons clutch-result-edit--special-value
           (if (and (memq (plist-get clutch-result-edit--column-def :type-category) '(text blob))
-                   (not (clutch-result--boolean-values clutch-result-edit--column-detail)))
+                   (not (clutch-result-edit--field-candidates)))
               text
             (string-trim-right text)))))
 
