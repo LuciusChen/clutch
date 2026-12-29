@@ -540,25 +540,24 @@ PragmataPro does, shifting the rest of that row."
 It should explain an ended session and work on a lost one."
   (require 'mongodb)
   (require 'clutch-mongodb)
-  (let ((lost (make-clutch-mongodb-conn
-               :client (make-mongodb-conn :closed t) :database "test"))
-        kill-ring
-        kill-ring-yank-pointer)
+  (let* ((lost (make-clutch-mongodb-conn
+                :client (make-mongodb-conn :closed t) :database "test"))
+         (result (clutch-mongodb--result-from-docs
+                  lost
+                  `((("_id" . ,(mongodb-object-id "6655aa112233445566778899"))
+                     ("name" . "Ann") ("joined" . ,(mongodb-datetime 1783499415123)))
+                    (("_id" . ,(mongodb-int64 202612290001)) ("name" . "Bob")
+                     ("credit" . ,(mongodb-decimal128 "129.50"))))))
+         (columns (clutch-db-result-columns result))
+         kill-ring
+         kill-ring-yank-pointer)
     (clutch-test--with-result-state
         (:connection nil
          :connection-params '(:backend mongodb)
          :source-table "users"
-         :columns '("_id" "name" "age" "clutch__document")
-         :column-defs '((:name "_id" :type-category numeric)
-                        (:name "name" :type-category text)
-                        (:name "age" :type-category numeric)
-                        (:name "clutch__document"
-                         :type-category json
-                         :hidden t
-                         :document-source t))
-         :rows (list (list 7 "Ann" 30
-                           (mongodb-document
-                            '(("_id" . 7) ("name" . "Ann") ("age" . 30)))))
+         :columns (mapcar (lambda (col) (plist-get col :name)) columns)
+         :column-defs columns
+         :rows (clutch-db-result-rows result)
          :render t)
       (ert-info ("ended session")
         (let ((err (should-error
@@ -571,15 +570,17 @@ It should explain an ended session and work on a lost one."
         (clutch-result-copy 'document-insert-one '((0) 0))
         (should (equal (current-kill 0)
                        (concat "db.getCollection(\"users\").insertOne("
-                               "{\"_id\":7,\"name\":\"Ann\",\"age\":30});"))))
-      ;; The snippet names the collection, the document and only the
-      ;; selected field.
-      (ert-info ("update the selected field")
-        (clutch-test--select-cells '(0 1))
+                               "{\"_id\":ObjectId(\"6655aa112233445566778899\"),\"name\":\"Ann\","
+                               "\"joined\":ISODate(\"2026-07-08T08:30:15.123Z\")});"))))
+      (ert-info ("replacing a document must not turn a decimal into an object")
+        (should-error (clutch-result-copy 'document-replace-one '((1) 1))
+                      :type 'user-error))
+      (ert-info ("update just the selected field by numeric ID")
+        (clutch-test--select-cells '(1 1))
         (clutch-result-copy 'document-update-one-set)
         (should (equal (current-kill 0)
                        (concat "db.getCollection(\"users\").updateOne("
-                               "{\"_id\":7}, {\"$set\":{\"name\":\"Ann\"}});")))))))
+                               "{\"_id\":202612290001}, {\"$set\":{\"name\":\"Bob\"}});")))))))
 
 (ert-deftest clutch-test-non-sql-results-reject-sql-mutation-commands ()
   "Document and key/value results should reject SQL-only mutation commands."

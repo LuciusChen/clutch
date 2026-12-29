@@ -1072,12 +1072,41 @@ display them in their Extended JSON spelling."
       (user-error "Cannot build MongoDB %s: no fields selected" action))
     pairs))
 
+(defun clutch-mongodb--mql-literal (value)
+  "Write VALUE as MQL, rejecting BSON types without a matching literal."
+  (cond
+   ((mongodb-object-id-p value)
+    (format "ObjectId(%s)" (json-encode (mongodb-object-id-hex value))))
+   ((mongodb-datetime-p value)
+    (format-time-string "ISODate(\"%Y-%m-%dT%H:%M:%S.%3NZ\")"
+                        (cons (mongodb-datetime-millis value) 1000) t))
+   ;; mongodb.el writes a bare integer as Int32 whenever it fits.
+   ((and (mongodb-int64-p value)
+         (not (<= -2147483648 (mongodb-int64-value value) 2147483647)))
+    (number-to-string (mongodb-int64-value value)))
+   ((or (mongodb-document-p value) (clutch-mongodb--alist-p value))
+    (concat "{"
+            (mapconcat (lambda (pair)
+                         (concat (json-encode (car pair)) ":"
+                                 (clutch-mongodb--mql-literal (cdr pair))))
+                       (clutch-mongodb--document-elements value) ",")
+            "}"))
+   ((or (vectorp value) (consp value))
+    (concat "[" (mapconcat #'clutch-mongodb--mql-literal value ",") "]"))
+   ;; Extended JSON is for display.  In a command it would write an object.
+   (t
+    (condition-case nil
+        (clutch--json-serialize-text (or value :null))
+      (clutch-db-error
+       (user-error "Cannot preserve BSON type %s in a MongoDB command"
+                   (clutch-mongodb--value-type-name value)))))))
+
 (defun clutch-mongodb--helper-call (collection method args)
   "Return MongoDB helper text for COLLECTION METHOD and ARGS."
   (format "db.getCollection(%s).%s(%s);"
-          (clutch-mongodb--json-encode-text collection)
+          (json-encode collection)
           method
-          (mapconcat #'clutch-mongodb--json-encode-text args ", ")))
+          (mapconcat #'clutch-mongodb--mql-literal args ", ")))
 
 (defun clutch-mongodb--field-type-counts (values)
   "Return sorted BSON type count objects for sampled VALUES."

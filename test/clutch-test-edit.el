@@ -80,7 +80,7 @@ the edit buffer behind it is killed with it."
                        '(("seed") ("B\nsecond ↵ line\nedited") ("C"))))))))
 
 (ert-deftest clutch-test-edit-cell-shows-metadata-and-completion-hints ()
-  "Edit buffer should expose enum metadata and completion affordances."
+  "Show enum choices and stage a pasted choice without its final newline."
   (clutch-test--with-open-edit-cell (buf result-buf)
       (:connection (make-clutch-test-conn :table "shipping_incidents" :backend 'mysql
                                           :columns '((:name "severity"
@@ -93,7 +93,8 @@ the edit buffer behind it is killed with it."
        :row-identity
        (clutch-test--primary-row-identity "shipping_incidents" '("severity") '(0)))
       '(0 0)
-    (with-current-buffer buf
+    (save-window-excursion
+      (switch-to-buffer buf)
       (should (string-match-p "\\[enum\\]" (format "%s" header-line-format)))
       (should (string-match-p "Set NULL.*Set DEFAULT"
                               (format "%s" header-line-format)))
@@ -103,7 +104,12 @@ the edit buffer behind it is killed with it."
                    (clutch-result-edit-completion-at-point)))
         (should (= beg (point-min)))
         (should (= end (point-max)))
-        (should (equal candidates '("low" "medium" "high")))))))
+        (should (equal candidates '("low" "medium" "high"))))
+      (erase-buffer)
+      (insert "high\n")
+      (clutch-result-edit-finish)
+      (with-current-buffer result-buf
+        (should (equal (cdar clutch--pending-edits) "high"))))))
 
 (ert-deftest clutch-test-jdbc-blob-encoding-survives-complete-edit-path ()
   "JDBC BLOB encoding should survive normalization, editing, staging, and wire."
@@ -150,36 +156,25 @@ the edit buffer behind it is killed with it."
            modified (coding-system-from-name "GB18030"))))))))
 
 (ert-deftest clutch-test-edit-cell-opens-null-state-placeholder ()
-  "Editing a NULL cell should show a placeholder while keeping buffer text empty."
-  (clutch-test--with-open-edit-cell (buf result-buf)
-      (:connection (make-clutch-test-conn :table "shipping_incidents"
-                                          :columns '((:name "note" :type "text")))
-       :source-table "shipping_incidents"
-       :columns '("id" "note")
-       :column-defs '((:name "id" :type-category numeric)
-                      (:name "note" :type-category text))
-       :rows '((1 nil))
-       :row-identity
-       (clutch-test--primary-row-identity "shipping_incidents" '("id") '(0)))
-      '(0 1)
-    (with-current-buffer buf
-      (should (eq clutch-result-edit--special-value 'null))
-      (should (equal (buffer-string) ""))
-      (should (overlayp clutch-result-edit--special-placeholder-overlay))
-      (should (equal
-               (substring-no-properties
-                (overlay-get clutch-result-edit--special-placeholder-overlay
-                             'after-string))
-               "<null>"))
-      (should (eq (get-text-property
-                   0 'face
-                   (overlay-get clutch-result-edit--special-placeholder-overlay
-                                'after-string))
-                  'clutch-null-face))
-      (insert "hello")
-      (should-not clutch-result-edit--special-value)
-      (should-not (overlayp clutch-result-edit--special-placeholder-overlay))
-      (should (equal (buffer-string) "hello")))))
+  "Typing replaces the NULL placeholder and uses the declared field type."
+  (clutch-test--with-sqlite-result (conn result)
+      '("CREATE TABLE flags (id INTEGER PRIMARY KEY, enabled BOOLEAN)"
+        "INSERT INTO flags VALUES (1, NULL)")
+      "SELECT * FROM flags"
+    (clutch--goto-cell 0 1)
+    (clutch-result-edit-cell)
+    (should (eq clutch-result-edit--special-value 'null))
+    (should (equal (buffer-string) ""))
+    (let ((shown (overlay-get clutch-result-edit--special-placeholder-overlay 'after-string)))
+      (should (equal shown "<null>"))
+      (should (eq (get-text-property 0 'face shown) 'clutch-null-face)))
+    (insert "true\n")
+    (should-not clutch-result-edit--special-value)
+    (should-not clutch-result-edit--special-placeholder-overlay)
+    (should (equal (buffer-string) "true\n"))
+    (clutch-result-edit-finish)
+    (with-current-buffer result
+      (should (equal clutch--pending-edits '((([1] . 1) . "true")))))))
 
 (ert-deftest clutch-test-edit-special-value-hints-follow-column-detail ()
   "Edit hints and commands should reject unsupported column special values."
@@ -375,53 +370,45 @@ Text cells containing JSON objects should still use the JSON editor."
                   (should-not (string-match-p pattern text)))))))))))
 
 (ert-deftest clutch-test-edit-cell-auto-json-closes-edit-flow ()
-  "Auto-opened JSON editors should close the parent edit flow."
-  (dolist (case '(cancel finish))
-    (ert-info ((format "case: %s" case))
-      (clutch-test--with-open-edit-cell (json-buf result-buf)
-          (:connection (make-clutch-test-conn :table "events"
-                                              :columns '((:name "payload" :type "text")))
-           :source-table "events"
-           :columns '("payload")
-           :column-defs '((:name "payload" :type-category text))
-           :rows '(("{\"ok\":true}"))
-           :row-identity
-           (clutch-test--primary-row-identity "events" '("payload") '(0)))
-          '(0 0)
-        (let ((parent-buf (buffer-local-value
-                           'clutch-result-edit-json--parent-buffer json-buf)))
-          (with-current-buffer json-buf
-            (should clutch-result-edit-json--whole-edit-p)
-            (when (eq case 'finish)
-              (erase-buffer)
-              (insert "{\"ok\":false}")))
-          (cl-letf (((symbol-function 'quit-window)
-                     (lambda (&optional kill _window)
-                       (when kill
-                         (kill-buffer (current-buffer))))))
-            (clutch-test--with-pop-to-buffer-capture another
-              (with-current-buffer result-buf (clutch-result-edit-cell))
-              (with-current-buffer json-buf
-                (pcase case
-                  ('cancel (clutch-result-edit-json-cancel))
-                  ('finish (clutch-result-edit-json-finish))))
-              (with-current-buffer another
-                (when (eq case 'finish)
-                  (erase-buffer)
-                  (insert "{\"another\":1}")
-                  (should-error (clutch-result-edit-json-finish) :type 'user-error)
-                  (should (and (buffer-live-p another) (equal (buffer-string) "{\"another\":1}"))))
-                (clutch-result-edit-json-cancel))))
-          (should-not (buffer-live-p json-buf))
-          (should-not (buffer-live-p parent-buf))
-          (with-current-buffer result-buf
-            (should-not clutch--active-edit-cell)
-            (if (eq case 'finish)
-                (should (equal clutch--pending-edits
-                               (list
-                                (cons (cons (vector "{\"ok\":true}") 0)
-                                      "{\"ok\":false}"))))
-              (should-not clutch--pending-edits))))))))
+  "Saving JSON compares with both the open draft and the stored value.
+A failed save leaves the editor usable, with no hidden edit to submit."
+  (clutch-test--with-sqlite-result (conn result)
+      '("CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT)"
+        "INSERT INTO events VALUES (1, '{\"ok\": 1}' || char(10)),
+                                    (2, CAST('{\"ok\":1}' || char(10) AS BLOB))")
+      "SELECT * FROM events ORDER BY id"
+    (dotimes (row 2)
+      (clutch--goto-cell row 1)
+      (clutch-test--type-keys "C-c ' C-c C-c")
+      (should-not clutch--pending-edits)
+      (execute-kbd-macro (kbd "C-c '"))
+      (let ((editor (current-buffer))
+            (parent clutch-result-edit-json--parent-buffer))
+        (should clutch-result-edit-json--whole-edit-p)
+        (erase-buffer)
+        (insert "{\"ok\":3}")
+        (switch-to-buffer result)
+        (clutch--goto-cell row 1)
+        (clutch-test--type-keys "C-c ' M-< C-s 1 RET DEL 2 C-c C-c")
+        (should (equal clutch--pending-edits `(((,(vector (1+ row)) . 1) . "{\"ok\":2}"))))
+        (switch-to-buffer editor)
+        (should-error (clutch-result-edit-json-finish) :type 'user-error)
+        (should (equal (buffer-string) "{\"ok\":3}"))
+        (switch-to-buffer result)
+        (clutch--goto-cell row 1)
+        (clutch-test--type-keys "C-c ' M-< C-s 2 RET DEL 1 C-c C-c")
+        (should-not clutch--pending-edits)
+        (switch-to-buffer editor)
+        (if (zerop row)
+            (clutch-result-edit-json-cancel)
+          (erase-buffer)
+          (insert "{\"ok\":1}")
+          (clutch-result-edit-json-finish))
+        (should-not (buffer-live-p editor))
+        (should-not (buffer-live-p parent))
+        (switch-to-buffer result)
+        (should-not clutch--active-edit-cell)
+        (should-not clutch--pending-edits)))))
 
 (ert-deftest clutch-test-edit-set-current-time-replaces-existing-value ()
   "The edit-buffer current-time helper should replace the current value with now."
@@ -1911,16 +1898,15 @@ A server-side filter, which wraps the query, keeps that table."
       '("CREATE TABLE main.people (id TEXT PRIMARY KEY, name TEXT)"
         "ATTACH DATABASE ':memory:' AS aux"
         "CREATE TABLE aux.people (pk INTEGER PRIMARY KEY, id TEXT, name TEXT, nick TEXT)"
-        "INSERT INTO aux.people VALUES (1, 'same', 'Ann', 'a'), (2, 'same', 'Bob', 'b')")
+        "INSERT INTO aux.people VALUES (1, 'same', 'Ann', ' a  '), (2, 'same', 'Bob', 'b')")
       "SELECT * FROM aux.people ORDER BY pk"
     (should (equal (plist-get clutch--row-identity :columns) '("pk")))
     (clutch-test--with-minibuffer-answers '("id" "= 'same'")
       (clutch-result-apply-filter))
     (clutch-test--await-queries)
     (let ((rows clutch--result-rows))
-      (clutch-result--apply-edit
-       0 (cl-position "nick" clutch--result-columns :test #'string=) "A"
-       (car rows) '(nil . "a"))
+      (clutch--goto-cell 0 (cl-position "nick" clutch--result-columns :test #'string=))
+      (clutch-test--type-keys "C-c ' C-a C-f X C-c C-c")
       (setq-local clutch--pending-deletes
                   (list (clutch-db-row-identity-values
                          (nth 1 rows) clutch--row-identity))
@@ -1928,14 +1914,14 @@ A server-side filter, which wraps the query, keeps that table."
                   '((("pk" . "3") ("id" . "x") ("name" . "Cy") ("nick" . "c")))))
     (should (equal (clutch-result--pending-sql-statements)
                    '("INSERT INTO aux.people (\"pk\", \"id\", \"name\", \"nick\") VALUES ('3', 'x', 'Cy', 'c')"
-                     "UPDATE aux.people SET \"nick\" = 'A' WHERE \"pk\" = 1"
+                     "UPDATE aux.people SET \"nick\" = ' Xa  ' WHERE \"pk\" = 1"
                      "DELETE FROM aux.people WHERE \"pk\" = 2")))
     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
       (clutch-result-submit)
       (clutch-test--await-queries))
     (should (equal (clutch-db-result-rows
                     (clutch-db-query conn "SELECT * FROM aux.people ORDER BY pk"))
-                   '((1 "same" "Ann" "A") (3 "x" "Cy" "c"))))
+                   '((1 "same" "Ann" " Xa  ") (3 "x" "Cy" "c"))))
     (should-not (clutch-db-result-rows
                  (clutch-db-query conn "SELECT * FROM main.people")))))
 
@@ -2087,7 +2073,7 @@ alias, quoted, qualified or through a CTE."
   "Delete only selected stored rows; keep the draft insert and the unselected NULL key."
   (clutch-test--with-sqlite-result (conn result)
       '("CREATE TABLE stock (code TEXT PRIMARY KEY, name TEXT)"
-        "INSERT INTO stock VALUES (NULL, 'keep'), ('k1', 'zeta')")
+        "INSERT INTO stock VALUES (NULL, 'keep'), ('k1', 'zeta'), ('k3', 'zeta2')")
       "SELECT code, name FROM stock WHERE name <> '' /*! inventory */ ORDER BY name"
     (clutch-test--with-minibuffer-answers '("zeta") (clutch-result-filter))
     (clutch-result-insert-row)
@@ -2095,7 +2081,7 @@ alias, quoted, qualified or through a CTE."
       (clutch-test--set-insert-field-value "code" "k2")
       (clutch-test--set-insert-field-value "name" "bob")
       (clutch-result-insert-stage))
-    (clutch--goto-cell 1 0)
+    (clutch--goto-cell 2 0)
     (let ((err (should-error (clutch-result-delete-rows) :type 'user-error)))
       (should (string-match-p "staged insert" (error-message-string err))))
     (clutch--goto-cell 0 0)
@@ -2105,14 +2091,14 @@ alias, quoted, qualified or through a CTE."
     (clutch-result-edit-finish)
     (clutch--goto-cell 0 0)
     (set-mark (point))
-    (clutch--goto-cell 1 0)
+    (clutch--goto-cell 2 0)
     (end-of-line)
     (let ((transient-mark-mode t))
       (activate-mark)
       (clutch-result-delete-rows))
     (should (equal (mapcar (lambda (sql) (car (split-string sql)))
                            (clutch-result--pending-sql-statements))
-                   '("INSERT" "DELETE")))
+                   '("INSERT" "DELETE" "DELETE")))
     (cl-letf (((symbol-function 'yes-or-no-p) #'always))
       (clutch-result-submit))
     (should (equal (clutch-db-result-rows (clutch-db-query conn "SELECT * FROM stock ORDER BY name"))

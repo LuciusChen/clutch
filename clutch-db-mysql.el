@@ -116,12 +116,11 @@ RECOVERED is non-nil when the MySQL wire connection was resynchronized."
               "; restored MySQL connection"
             "; disconnected MySQL connection because timeout recovery failed")))
 
-(defun clutch-db-mysql--handle-query-timeout (conn err &optional stmt)
-  "Recover or close CONN after MySQL query timeout ERR, then signal error.
-STMT is released only once recovery has resynchronized the wire."
-  (let ((recovered (clutch-db-interrupt-query conn)))
-    (if recovered
-        (when stmt (ignore-errors (mysql-stmt-close stmt)))
+(defun clutch-db-mysql--handle-query-timeout (conn err)
+  "Recover or close CONN after MySQL query timeout ERR, then signal error."
+  (let* ((live (mysql-live-p conn))
+         (recovered (and live (clutch-db-interrupt-query conn))))
+    (when (and live (not recovered))
       (ignore-errors (mysql-disconnect conn)))
     (signal 'clutch-db-error
             (list (clutch-db-mysql--timeout-error-message err recovered)))))
@@ -842,37 +841,20 @@ Decline when the installed mysql.el cannot execute asynchronously."
 
 (cl-defmethod clutch-db-execute-params ((conn mysql-conn) sql params)
   "Execute parameterized SQL on MySQL CONN with PARAMS."
-  (let (stmt result pending-error timeout-error)
-    (condition-case err
-        (setq stmt (mysql-prepare conn sql))
-      (mysql-timeout
-       (setq timeout-error err))
-      (mysql-error
-       (setq pending-error err)))
-    (when stmt
-      (unwind-protect
-          (condition-case err
-              (setq result
-                    (clutch-db-mysql--wrap-result
-                     (apply #'mysql-execute
-                            stmt (clutch-db-param-values params))))
-            (mysql-timeout
-             (setq timeout-error err))
-            (mysql-error
-             (setq pending-error err)))
-        ;; A timed-out statement leaves its response on the wire; closing it
-        ;; here would desynchronize the session before recovery can drain it.
-        (unless timeout-error
-          (condition-case err
-              (mysql-stmt-close stmt)
-            (mysql-error
-             (unless (or pending-error result)
-               (setq pending-error err)))))))
-    (when timeout-error
-      (clutch-db-mysql--handle-query-timeout conn timeout-error stmt))
-    (if pending-error
-        (signal 'clutch-db-error (clutch-db--error-data pending-error))
-      result)))
+  (let (stmt)
+    (unwind-protect
+        (condition-case err
+            (progn
+              (setq stmt (mysql-prepare conn sql))
+              (clutch-db-mysql--wrap-result
+               (apply #'mysql-execute stmt (clutch-db-param-values params))))
+          (mysql-timeout
+           (clutch-db-mysql--handle-query-timeout conn err))
+          (mysql-error
+           (signal 'clutch-db-error (clutch-db--error-data err))))
+      ;; Finish timeout recovery before sending another command.
+      (when (and stmt (mysql-live-p conn))
+        (ignore-error mysql-error (mysql-stmt-close stmt))))))
 
 ;;;; SQL dialect methods
 

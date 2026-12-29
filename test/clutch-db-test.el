@@ -4928,7 +4928,8 @@ cannot be read still delivers its result, with the reason as a message."
       ;; A timeout resynchronizes or closes CONN before the result returns.
       (let (interrupted)
         (setq readable 'timeout)
-        (cl-letf (((symbol-function 'clutch-db-interrupt-query)
+        (cl-letf (((symbol-function 'mysql-live-p) #'always)
+                  ((symbol-function 'clutch-db-interrupt-query)
                    (lambda (actual) (setq interrupted actual) t)))
           (should (string-prefix-p
                    "Warnings could not be read: "
@@ -10650,22 +10651,15 @@ that file, or in a new, empty in-memory database, without a word."
   "MySQL query, prepared execution and ER metadata timeouts recover or close."
   (require 'clutch-db-mysql)
   (require 'mysql)
-  (dolist (case '((query   t   "restored MySQL connection")
-                  (query   nil "timeout recovery failed")
-                  (execute t   "restored MySQL connection")
-                  (execute nil "timeout recovery failed")
-                  (foreign-keys t "restored MySQL connection")
-                  (foreign-keys nil "timeout recovery failed")
-                  (referencing-keys t "restored MySQL connection")
-                  (referencing-keys nil "timeout recovery failed")
-                  (column-details t "restored MySQL connection")
-                  (column-details nil "timeout recovery failed")))
-    (pcase-let ((`(,entry ,recovers ,expected-message) case))
+  (dolist (entry '(query execute foreign-keys referencing-keys column-details))
+    ;; mysql.el closes a timed-out prepared execution before returning control.
+    (dolist (recovers (if (eq entry 'execute) '(nil) '(t nil)))
       (ert-info ((format "entry: %s recovers: %s" entry recovers))
         (let ((conn (make-mysql-conn :host "127.0.0.1" :port 3306
                                      :user "root" :database "test"))
-              interrupted closed disconnected message)
-          (cl-letf (((symbol-function 'mysql-query)
+              (live t) interrupted disconnected message)
+          (cl-letf (((symbol-function 'mysql-live-p) (lambda (_conn) live))
+                    ((symbol-function 'mysql-query)
                      (lambda (_conn _sql)
                        (signal 'mysql-timeout
                                '("Timed out waiting for 4 bytes"))))
@@ -10673,14 +10667,14 @@ that file, or in a new, empty in-memory database, without a word."
                      (lambda (_conn _sql) 'fake-stmt))
                     ((symbol-function 'mysql-execute)
                      (lambda (&rest _)
+                       (setq live nil)
                        (signal 'mysql-timeout
                                '("Timed out waiting for 4 bytes"))))
                     ((symbol-function 'mysql-stmt-close)
-                     (lambda (_stmt) (setq closed t)))
+                     (lambda (_stmt) (ert-fail "Closing a disconnected statement")))
                     ((symbol-function 'clutch-db-interrupt-query)
                      (lambda (mysql-conn)
                        (should (eq mysql-conn conn))
-                       (should-not closed)
                        (setq interrupted t)
                        recovers))
                     ((symbol-function 'mysql-disconnect)
@@ -10689,7 +10683,7 @@ that file, or in a new, empty in-memory database, without a word."
                        (setq disconnected t))))
             (condition-case err
                 (pcase entry
-                  ('query (clutch-db-query conn "SELECT SLEEP(60)"))
+                  ('query (clutch-db-query conn "SELECT id FROM t"))
                   ('execute (clutch-db-execute-params
                              conn "UPDATE t SET a = ?" '("v")))
                   ('foreign-keys (clutch-db-foreign-keys conn "t"))
@@ -10697,9 +10691,11 @@ that file, or in a new, empty in-memory database, without a word."
                   ('column-details (clutch-db-column-details conn "t")))
               (clutch-db-error
                (setq message (error-message-string err)))))
-          (should interrupted)
-          (should (eq disconnected (not recovers)))
-          (should (string-match-p expected-message message)))))))
+          (should (eq interrupted live))
+          (should (eq disconnected (and live (not recovers))))
+          (should (string-match-p (if recovers "restored MySQL connection"
+                                    "timeout recovery failed")
+                                  message)))))))
 
 (ert-deftest clutch-db-test-jdbc-recv-response-timeout-spares-other-connections ()
   "A silent JDBC request should retire only its own logical connection."
@@ -11174,7 +11170,8 @@ that file, or in a new, empty in-memory database, without a word."
   (require 'mysql)
   (require 'clutch-db-mysql)
   (let ((conn (make-mysql-conn :database "app")))
-    (cl-letf (((symbol-function 'mysql-prepare) (lambda (_c _s) 'stmt))
+    (cl-letf (((symbol-function 'mysql-live-p) #'always)
+              ((symbol-function 'mysql-prepare) (lambda (_c _s) 'stmt))
               ((symbol-function 'mysql-execute)
                (lambda (&rest _) (make-mysql-result :affected-rows 1)))
               ((symbol-function 'mysql-stmt-close)

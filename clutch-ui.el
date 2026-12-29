@@ -2752,8 +2752,9 @@ Preserves point position (row + column) across the render."
       (clutch--goto-cell 0 nil))
      (t (goto-char (point-min))))))
 
-(defun clutch--row-splice-context (ridx nrows rows)
+(defun clutch--row-splice-context (ridx nrows rows &optional state)
   "Return render context for splicing row RIDX in place, or nil if unsafe.
+STATE supplies shared lookups for a batch of changes.
 NROWS is the count of plain ROWS; RIDX at or beyond NROWS renders a staged
 pending-insert ghost row instead.  Returns nil when the row is missing or the
 pixel layout no longer matches `clutch--column-pixel-widths', signaling that a
@@ -2762,7 +2763,7 @@ full `clutch--refresh-display' redraw is required instead."
          (iidx (and pendingp (- ridx nrows)))
          (widths (clutch--effective-widths))
          (pixel-metric (clutch--pixel-metric-signature))
-         (base-render-state (clutch--build-render-state))
+         (base-render-state (or state (clutch--build-render-state)))
          (row (if pendingp
                   (nth iidx (clutch--pending-insert-render-rows base-render-state))
                 (nth ridx rows)))
@@ -2781,8 +2782,8 @@ full `clutch--refresh-display' redraw is required instead."
               (or clutch--page-offset
                   (* clutch--page-current clutch-result-max-rows)))))))
 
-(defun clutch--replace-row-at-index (ridx)
-  "Re-render row RIDX in place without a full body redraw.
+(defun clutch--replace-row-at-index (ridx &optional state)
+  "Re-render row RIDX in place, reusing render STATE when supplied.
 Falls back to `clutch--refresh-display' when row-local replacement is unsafe."
   (let* ((rows (clutch--result-display-rows))
          (nrows (length rows))
@@ -2805,7 +2806,7 @@ Falls back to `clutch--refresh-display' when row-local replacement is unsafe."
                             (forward-line 1)
                             (point))))
              (inhibit-read-only t)
-             (ctx (clutch--row-splice-context ridx nrows rows)))
+             (ctx (clutch--row-splice-context ridx nrows rows state)))
         (if (not ctx)
             (clutch--refresh-display)
           (let ((new-len
