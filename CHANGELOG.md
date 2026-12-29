@@ -8,7 +8,8 @@
 
 ### Fixed
 
-- Editing a text cell keeps trailing whitespace. Copied MongoDB commands use executable `ObjectId(...)` literals.
+- Editing a text cell keeps trailing whitespace. Saving unchanged JSON leaves the original value intact.
+- Copied MongoDB commands preserve object IDs and dates with `ObjectId(...)` and `ISODate(...)`.
 - A timed-out MySQL statement no longer opens a cancellation connection when the driver already closed the session.
 - SQLite now rejects grid submission during an open console transaction, preventing an unintended commit of pending console changes.
 

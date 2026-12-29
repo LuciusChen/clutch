@@ -543,23 +543,24 @@ It should explain an ended session and work on a lost one."
   (let ((lost (make-clutch-mongodb-conn
                :client (make-mongodb-conn :closed t) :database "test"))
         (id (mongodb-object-id "6655aa112233445566778899"))
+        (joined (mongodb-datetime 1783499415123))
         kill-ring
         kill-ring-yank-pointer)
     (clutch-test--with-result-state
         (:connection nil
          :connection-params '(:backend mongodb)
          :source-table "users"
-         :columns '("_id" "name" "age" "clutch__document")
+         :columns '("_id" "name" "joined" "clutch__document")
          :column-defs '((:name "_id" :type-category text)
                         (:name "name" :type-category text)
-                        (:name "age" :type-category numeric)
+                        (:name "joined" :type-category text)
                         (:name "clutch__document"
                          :type-category json
                          :hidden t
                          :document-source t))
-         :rows (list (list id "Ann" 30
+         :rows (list (list id "Ann" joined
                            (mongodb-document
-                            `(("_id" . ,id) ("name" . "Ann") ("age" . 30)))))
+                            `(("_id" . ,id) ("name" . "Ann") ("joined" . ,joined)))))
          :render t)
       (ert-info ("ended session")
         (let ((err (should-error
@@ -572,7 +573,8 @@ It should explain an ended session and work on a lost one."
         (clutch-result-copy 'document-insert-one '((0) 0))
         (should (equal (current-kill 0)
                        (concat "db.getCollection(\"users\").insertOne("
-                               "{\"_id\":ObjectId(\"6655aa112233445566778899\"),\"name\":\"Ann\",\"age\":30});"))))
+                               "{\"_id\":ObjectId(\"6655aa112233445566778899\"),\"name\":\"Ann\","
+                               "\"joined\":ISODate(\"2026-07-08T08:30:15.123Z\")});"))))
       ;; The snippet names the collection, the document and only the
       ;; selected field.
       (ert-info ("update the selected field")

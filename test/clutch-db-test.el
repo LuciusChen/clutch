@@ -10692,7 +10692,7 @@ that file, or in a new, empty in-memory database, without a word."
               (clutch-db-error
                (setq message (error-message-string err)))))
           (should (eq interrupted live))
-          (should (eq disconnected (not recovers)))
+          (should (eq disconnected (and live (not recovers))))
           (should (string-match-p (if recovers "restored MySQL connection"
                                     "timeout recovery failed")
                                   message)))))))

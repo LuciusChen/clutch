@@ -118,8 +118,10 @@ RECOVERED is non-nil when the MySQL wire connection was resynchronized."
 
 (defun clutch-db-mysql--handle-query-timeout (conn err)
   "Recover or close CONN after MySQL query timeout ERR, then signal error."
-  (let ((recovered (and (mysql-live-p conn) (clutch-db-interrupt-query conn))))
-    (unless recovered (ignore-errors (mysql-disconnect conn)))
+  (let* ((live (mysql-live-p conn))
+         (recovered (and live (clutch-db-interrupt-query conn))))
+    (when (and live (not recovered))
+      (ignore-errors (mysql-disconnect conn)))
     (signal 'clutch-db-error
             (list (clutch-db-mysql--timeout-error-message err recovered)))))
 

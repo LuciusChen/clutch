@@ -1911,14 +1911,18 @@ A server-side filter, which wraps the query, keeps that table."
       '("CREATE TABLE main.people (id TEXT PRIMARY KEY, name TEXT)"
         "ATTACH DATABASE ':memory:' AS aux"
         "CREATE TABLE aux.people (pk INTEGER PRIMARY KEY, id TEXT, name TEXT, nick TEXT)"
-        "INSERT INTO aux.people VALUES (1, 'same', 'Ann', 'a  '), (2, 'same', 'Bob', 'b')")
+        "INSERT INTO aux.people VALUES (1, 'same', 'Ann', 'a  '), (2, 'same', 'Bob', '{\"ok\":true}' || char(10))")
       "SELECT * FROM aux.people ORDER BY pk"
     (should (equal (plist-get clutch--row-identity :columns) '("pk")))
     (clutch-test--with-minibuffer-answers '("id" "= 'same'")
       (clutch-result-apply-filter))
     (clutch-test--await-queries)
-    (let ((rows clutch--result-rows))
-      (clutch--goto-cell 0 (cl-position "nick" clutch--result-columns :test #'string=))
+    (let ((rows clutch--result-rows)
+          (nick (cl-position "nick" clutch--result-columns :test #'string=)))
+      (clutch--goto-cell 1 nick)
+      (clutch-test--type-keys "C-c ' C-c C-c")
+      (should-not clutch--pending-edits)
+      (clutch--goto-cell 0 nick)
       (clutch-test--type-keys "C-c ' C-a X C-c C-c")
       (setq-local clutch--pending-deletes
                   (list (clutch-db-row-identity-values

@@ -1073,10 +1073,13 @@ display them in their Extended JSON spelling."
     pairs))
 
 (defun clutch-mongodb--mql-literal (value)
-  "Write VALUE for an executable helper, preserving BSON object IDs."
+  "Write VALUE for an executable helper, preserving BSON IDs and dates."
   (cond
    ((mongodb-object-id-p value)
     (format "ObjectId(%s)" (json-encode (mongodb-object-id-hex value))))
+   ((mongodb-datetime-p value)
+    (format-time-string "ISODate(\"%Y-%m-%dT%H:%M:%S.%3NZ\")"
+                        (cons (mongodb-datetime-millis value) 1000) t))
    ((or (mongodb-document-p value) (clutch-mongodb--alist-p value))
     (concat "{"
             (mapconcat (lambda (pair)

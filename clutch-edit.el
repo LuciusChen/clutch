@@ -602,17 +602,18 @@ With WHOLE-EDIT-P, save or cancel the parent cell edit as well."
   (unless (clutch-result-edit--json-editor-available-p)
     (user-error "Column %s is not JSON and current text is not a JSON object or array"
                 clutch-result-edit--column-name))
-  (clutch--open-json-sub-editor
-   (format "*clutch-edit-json: %s*" clutch-result-edit--column-name)
-   (clutch-result--json-normalize-string
-    (string-trim (buffer-substring-no-properties (point-min) (point-max)))
-    clutch-result-edit--column-name)
-   clutch-result-edit--column-name
-   (lambda (value)
-     (erase-buffer)
-     (insert value)
-     (goto-char (point-min)))
-   whole-edit-p))
+  (let ((initial (clutch-result--json-normalize-string
+                  (string-trim (buffer-substring-no-properties (point-min) (point-max)))
+                  clutch-result-edit--column-name)))
+    (clutch--open-json-sub-editor
+     (format "*clutch-edit-json: %s*" clutch-result-edit--column-name)
+     initial clutch-result-edit--column-name
+     (lambda (value)
+       (unless (equal initial value)
+         (erase-buffer)
+         (insert value)
+         (goto-char (point-min))))
+     whole-edit-p)))
 
 ;;;###autoload
 (defun clutch-result-edit-json-finish ()
