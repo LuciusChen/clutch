@@ -720,12 +720,14 @@ the Record projection when checking that draft at save time."
                             "%" "%%" ; Literal identifiers in a header-line format.
                             (concat (clutch--table-key-label (clutch--result-source-key))
                                     "." source-column)))
+             ;; On the first edit the editor already compares against the stored value.
              (original-state
-              (clutch-result-edit--state-for-value
-               original
-               (unless (or (null original)
-                           (eq original clutch--cell-default-placeholder))
-                 (clutch-result--editable-field-string original col-def detail))))
+              (when opened-draft
+                (clutch-result-edit--state-for-value
+                 original
+                 (unless (or (null original)
+                             (eq original clutch--cell-default-placeholder))
+                   (clutch-result--editable-field-string original col-def detail)))))
              (result-buf (current-buffer))
              (target-cell (cons ridx cidx))
              (viewport (when-let* ((win (get-buffer-window result-buf t)))
@@ -866,7 +868,8 @@ relying on the selected window."
 (defun clutch-result--apply-edit (ridx cidx new-value original-row original-state
                                       &optional draft-current-p)
   "Record edit for row RIDX, column CIDX with NEW-VALUE.
-ORIGINAL-ROW and ORIGINAL-STATE are the row and cell state at editor entry.
+ORIGINAL-ROW is the row at editor entry.  When editing a draft,
+ORIGINAL-STATE holds the stored cell state to recognize a reversion.
 DRAFT-CURRENT-P checks that the editor still owns the draft it opened.
 Refresh the affected row and footer in place when possible."
   (clutch--refuse-while-running clutch-connection)
@@ -878,8 +881,7 @@ Refresh the affected row and footer in place when possible."
                   (user-error "Edited row no longer exists; reopen the edit buffer")))
          (identity-vec (clutch-db-row-identity-values row row-identity))
          (key (cons identity-vec cidx))
-         (slot (cl-member key clutch--pending-edits :key #'car :test #'equal))
-         (new-state (clutch-result-edit--state-for-value new-value)))
+         (slot (cl-member key clutch--pending-edits :key #'car :test #'equal)))
     ;; A new result can have the same values at this position for another
     ;; table or projection.  Its rows belong to a different snapshot.
     (unless (eq row original-row)
@@ -887,7 +889,9 @@ Refresh the affected row and footer in place when possible."
     (when (and draft-current-p (not (funcall draft-current-p)))
       (user-error "The field's draft changed; reopen the edit buffer"))
     ;; Each replacement has its own identity, including an edit back to the same value.
-    (cond ((clutch-result-edit--same-state-p new-state original-state)
+    (cond ((and original-state
+                (clutch-result-edit--same-state-p
+                 (clutch-result-edit--state-for-value new-value) original-state))
            (setq clutch--pending-edits (delq (car slot) clutch--pending-edits)))
           (slot (setcar slot (cons key new-value)))
           (t (push (cons key new-value) clutch--pending-edits))))

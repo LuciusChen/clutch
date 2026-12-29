@@ -1080,6 +1080,10 @@ display them in their Extended JSON spelling."
    ((mongodb-datetime-p value)
     (format-time-string "ISODate(\"%Y-%m-%dT%H:%M:%S.%3NZ\")"
                         (cons (mongodb-datetime-millis value) 1000) t))
+   ;; mongodb.el writes a bare integer as Int32 whenever it fits.
+   ((and (mongodb-int64-p value)
+         (not (<= -2147483648 (mongodb-int64-value value) 2147483647)))
+    (number-to-string (mongodb-int64-value value)))
    ((or (mongodb-document-p value) (clutch-mongodb--alist-p value))
     (concat "{"
             (mapconcat (lambda (pair)

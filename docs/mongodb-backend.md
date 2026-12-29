@@ -64,7 +64,7 @@ Completion suggests collections, sampled field paths, common stages/operators, c
 Clutch maps MongoDB objects onto its shared browser:
 
 - Databases → schemas; collections → tables; sampled field paths → columns; nested documents/arrays → JSON cells (viewable with `v`).
-- Result grids are **read-only** (no staged SQL row editing or manual transactions), while copy/refine (`c`), CSV/TSV/Org export (`e`), page filter (`/`), and numeric aggregation (`A`) work as usual. Copy/export on collection query results can also generate `insertOne`, `insertMany`, `replaceOne`, `updateOne`, and `deleteOne` snippets. If a document contains a type the command cannot preserve (such as Decimal128 or Int64), select only the fields you want to change and use `c U`.
+- Result grids are **read-only** (no staged SQL row editing or manual transactions), while copy/refine (`c`), CSV/TSV/Org export (`e`), page filter (`/`), and numeric aggregation (`A`) work as usual. Copy/export on collection query results can also generate `insertOne`, `insertMany`, `replaceOne`, `updateOne`, and `deleteOne` snippets. If a field contains a Decimal128 or an Int64 that fits in 32 bits, use `c U` to update just the other fields. The command must still be able to preserve the type of `_id`.
 - Jumping to a collection (`C-c C-j`) inserts `db.getCollection(...).find({}).limit(20);`. Object actions (`C-c C-o` or Embark) on a collection support:
   - **Describe (`d`):** JSON schema profile (sampled field paths, presence/type counts, sample values, indexes)
   - **Show definition (`s`):** collection metadata JSON

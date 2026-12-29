@@ -368,7 +368,7 @@ Text cells containing JSON objects should still use the JSON editor."
 A failed save leaves the editor usable, with no hidden edit to submit."
   (clutch-test--with-sqlite-result (conn result)
       '("CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT)"
-        "INSERT INTO events VALUES (1, '{\"ok\":1}' || char(10)),
+        "INSERT INTO events VALUES (1, '{\"ok\": 1}' || char(10)),
                                     (2, CAST('{\"ok\":1}' || char(10) AS BLOB))")
       "SELECT * FROM events ORDER BY id"
     (dotimes (row 2)

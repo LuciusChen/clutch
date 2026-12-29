@@ -546,7 +546,7 @@ It should explain an ended session and work on a lost one."
                   lost
                   `((("_id" . ,(mongodb-object-id "6655aa112233445566778899"))
                      ("name" . "Ann") ("joined" . ,(mongodb-datetime 1783499415123)))
-                    (("_id" . 7) ("name" . "Bob")
+                    (("_id" . ,(mongodb-int64 202612290001)) ("name" . "Bob")
                      ("credit" . ,(mongodb-decimal128 "129.50"))))))
          (columns (clutch-db-result-columns result))
          kill-ring
@@ -575,12 +575,12 @@ It should explain an ended session and work on a lost one."
       (ert-info ("replacing a document must not turn a decimal into an object")
         (should-error (clutch-result-copy 'document-replace-one '((1) 1))
                       :type 'user-error))
-      (ert-info ("update the selected field")
-        (clutch-test--select-cells '(0 1))
+      (ert-info ("update just the selected field by numeric ID")
+        (clutch-test--select-cells '(1 1))
         (clutch-result-copy 'document-update-one-set)
         (should (equal (current-kill 0)
                        (concat "db.getCollection(\"users\").updateOne("
-                               "{\"_id\":ObjectId(\"6655aa112233445566778899\")}, {\"$set\":{\"name\":\"Ann\"}});")))))))
+                               "{\"_id\":202612290001}, {\"$set\":{\"name\":\"Bob\"}});")))))))
 
 (ert-deftest clutch-test-non-sql-results-reject-sql-mutation-commands ()
   "Document and key/value results should reject SQL-only mutation commands."
