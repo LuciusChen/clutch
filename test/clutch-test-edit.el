@@ -1911,16 +1911,15 @@ A server-side filter, which wraps the query, keeps that table."
       '("CREATE TABLE main.people (id TEXT PRIMARY KEY, name TEXT)"
         "ATTACH DATABASE ':memory:' AS aux"
         "CREATE TABLE aux.people (pk INTEGER PRIMARY KEY, id TEXT, name TEXT, nick TEXT)"
-        "INSERT INTO aux.people VALUES (1, 'same', 'Ann', 'a'), (2, 'same', 'Bob', 'b')")
+        "INSERT INTO aux.people VALUES (1, 'same', 'Ann', 'a  '), (2, 'same', 'Bob', 'b')")
       "SELECT * FROM aux.people ORDER BY pk"
     (should (equal (plist-get clutch--row-identity :columns) '("pk")))
     (clutch-test--with-minibuffer-answers '("id" "= 'same'")
       (clutch-result-apply-filter))
     (clutch-test--await-queries)
     (let ((rows clutch--result-rows))
-      (clutch-result--apply-edit
-       0 (cl-position "nick" clutch--result-columns :test #'string=) "A"
-       (car rows) '(nil . "a"))
+      (clutch--goto-cell 0 (cl-position "nick" clutch--result-columns :test #'string=))
+      (clutch-test--type-keys "C-c ' C-a X C-c C-c")
       (setq-local clutch--pending-deletes
                   (list (clutch-db-row-identity-values
                          (nth 1 rows) clutch--row-identity))
@@ -1928,14 +1927,14 @@ A server-side filter, which wraps the query, keeps that table."
                   '((("pk" . "3") ("id" . "x") ("name" . "Cy") ("nick" . "c")))))
     (should (equal (clutch-result--pending-sql-statements)
                    '("INSERT INTO aux.people (\"pk\", \"id\", \"name\", \"nick\") VALUES ('3', 'x', 'Cy', 'c')"
-                     "UPDATE aux.people SET \"nick\" = 'A' WHERE \"pk\" = 1"
+                     "UPDATE aux.people SET \"nick\" = 'Xa  ' WHERE \"pk\" = 1"
                      "DELETE FROM aux.people WHERE \"pk\" = 2")))
     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
       (clutch-result-submit)
       (clutch-test--await-queries))
     (should (equal (clutch-db-result-rows
                     (clutch-db-query conn "SELECT * FROM aux.people ORDER BY pk"))
-                   '((1 "same" "Ann" "A") (3 "x" "Cy" "c"))))
+                   '((1 "same" "Ann" "Xa  ") (3 "x" "Cy" "c"))))
     (should-not (clutch-db-result-rows
                  (clutch-db-query conn "SELECT * FROM main.people")))))
 
@@ -2087,7 +2086,7 @@ alias, quoted, qualified or through a CTE."
   "Delete only selected stored rows; keep the draft insert and the unselected NULL key."
   (clutch-test--with-sqlite-result (conn result)
       '("CREATE TABLE stock (code TEXT PRIMARY KEY, name TEXT)"
-        "INSERT INTO stock VALUES (NULL, 'keep'), ('k1', 'zeta')")
+        "INSERT INTO stock VALUES (NULL, 'keep'), ('k1', 'zeta'), ('k3', 'zeta2')")
       "SELECT code, name FROM stock WHERE name <> '' /*! inventory */ ORDER BY name"
     (clutch-test--with-minibuffer-answers '("zeta") (clutch-result-filter))
     (clutch-result-insert-row)
@@ -2095,7 +2094,7 @@ alias, quoted, qualified or through a CTE."
       (clutch-test--set-insert-field-value "code" "k2")
       (clutch-test--set-insert-field-value "name" "bob")
       (clutch-result-insert-stage))
-    (clutch--goto-cell 1 0)
+    (clutch--goto-cell 2 0)
     (let ((err (should-error (clutch-result-delete-rows) :type 'user-error)))
       (should (string-match-p "staged insert" (error-message-string err))))
     (clutch--goto-cell 0 0)
@@ -2105,14 +2104,14 @@ alias, quoted, qualified or through a CTE."
     (clutch-result-edit-finish)
     (clutch--goto-cell 0 0)
     (set-mark (point))
-    (clutch--goto-cell 1 0)
+    (clutch--goto-cell 2 0)
     (end-of-line)
     (let ((transient-mark-mode t))
       (activate-mark)
       (clutch-result-delete-rows))
     (should (equal (mapcar (lambda (sql) (car (split-string sql)))
                            (clutch-result--pending-sql-statements))
-                   '("INSERT" "DELETE")))
+                   '("INSERT" "DELETE" "DELETE")))
     (cl-letf (((symbol-function 'yes-or-no-p) #'always))
       (clutch-result-submit))
     (should (equal (clutch-db-result-rows (clutch-db-query conn "SELECT * FROM stock ORDER BY name"))

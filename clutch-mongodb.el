@@ -1072,12 +1072,28 @@ display them in their Extended JSON spelling."
       (user-error "Cannot build MongoDB %s: no fields selected" action))
     pairs))
 
+(defun clutch-mongodb--mql-literal (value)
+  "Write VALUE for an executable helper, preserving BSON object IDs."
+  (cond
+   ((mongodb-object-id-p value)
+    (format "ObjectId(%s)" (json-encode (mongodb-object-id-hex value))))
+   ((or (mongodb-document-p value) (clutch-mongodb--alist-p value))
+    (concat "{"
+            (mapconcat (lambda (pair)
+                         (concat (json-encode (car pair)) ":"
+                                 (clutch-mongodb--mql-literal (cdr pair))))
+                       (clutch-mongodb--document-elements value) ",")
+            "}"))
+   ((or (vectorp value) (consp value))
+    (concat "[" (mapconcat #'clutch-mongodb--mql-literal value ",") "]"))
+   (t (clutch-mongodb--json-encode-text value))))
+
 (defun clutch-mongodb--helper-call (collection method args)
   "Return MongoDB helper text for COLLECTION METHOD and ARGS."
   (format "db.getCollection(%s).%s(%s);"
           (clutch-mongodb--json-encode-text collection)
           method
-          (mapconcat #'clutch-mongodb--json-encode-text args ", ")))
+          (mapconcat #'clutch-mongodb--mql-literal args ", ")))
 
 (defun clutch-mongodb--field-type-counts (values)
   "Return sorted BSON type count objects for sampled VALUES."

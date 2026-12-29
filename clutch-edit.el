@@ -370,9 +370,11 @@ not part of the buffer text."
 
 (defun clutch-result-edit--current-state ()
   "Return the current edit buffer's comparable value state."
-  (cons clutch-result-edit--special-value
-        (string-trim-right
-         (buffer-substring-no-properties (point-min) (point-max)))))
+  (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+    (cons clutch-result-edit--special-value
+          (if (memq (plist-get clutch-result-edit--column-def :type-category) '(text blob))
+              text
+            (string-trim-right text)))))
 
 (defun clutch-result-edit--null-available-p ()
   "Return non-nil when the current column accepts database NULL."
@@ -505,7 +507,7 @@ closing a cell editor; otherwise the Record keeps its current field."
            clutch-result-edit--special-value)
         (clutch-result--validate-field-value
          clutch-result-edit--column-name
-         (string-trim-right (buffer-string))
+         (cdr (clutch-result-edit--current-state))
          clutch-result-edit--column-def
          clutch-result-edit--column-detail))
     (user-error (error-message-string err))))
@@ -718,9 +720,7 @@ the Record projection when checking that draft at save time."
                original
                (unless (or (null original)
                            (eq original clutch--cell-default-placeholder))
-                 (string-trim-right
-                  (clutch-result--editable-field-string
-                   original col-def detail)))))
+                 (clutch-result--editable-field-string original col-def detail))))
              (result-buf (current-buffer))
              (target-cell (cons ridx cidx))
              (viewport (when-let* ((win (get-buffer-window result-buf t)))
@@ -1325,8 +1325,9 @@ Use \\[clutch-result-submit] in the result buffer to submit."
                              (nth ridx display-rows)
                              row-identity)))
           (cl-pushnew identity-vec clutch--pending-deletes :test #'equal)))
-      (dolist (ridx real-indices)
-        (clutch--replace-row-at-index ridx))
+      (let ((state (clutch--build-render-state)))
+        (dolist (ridx real-indices)
+          (clutch--replace-row-at-index ridx state)))
       (clutch--refresh-footer-line)
       (force-mode-line-update)
       (message "%s row%s staged for deletion — C-c C-c to submit"

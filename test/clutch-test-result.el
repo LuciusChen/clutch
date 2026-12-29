@@ -542,6 +542,7 @@ It should explain an ended session and work on a lost one."
   (require 'clutch-mongodb)
   (let ((lost (make-clutch-mongodb-conn
                :client (make-mongodb-conn :closed t) :database "test"))
+        (id (mongodb-object-id "6655aa112233445566778899"))
         kill-ring
         kill-ring-yank-pointer)
     (clutch-test--with-result-state
@@ -549,16 +550,16 @@ It should explain an ended session and work on a lost one."
          :connection-params '(:backend mongodb)
          :source-table "users"
          :columns '("_id" "name" "age" "clutch__document")
-         :column-defs '((:name "_id" :type-category numeric)
+         :column-defs '((:name "_id" :type-category text)
                         (:name "name" :type-category text)
                         (:name "age" :type-category numeric)
                         (:name "clutch__document"
                          :type-category json
                          :hidden t
                          :document-source t))
-         :rows (list (list 7 "Ann" 30
+         :rows (list (list id "Ann" 30
                            (mongodb-document
-                            '(("_id" . 7) ("name" . "Ann") ("age" . 30)))))
+                            `(("_id" . ,id) ("name" . "Ann") ("age" . 30)))))
          :render t)
       (ert-info ("ended session")
         (let ((err (should-error
@@ -571,7 +572,7 @@ It should explain an ended session and work on a lost one."
         (clutch-result-copy 'document-insert-one '((0) 0))
         (should (equal (current-kill 0)
                        (concat "db.getCollection(\"users\").insertOne("
-                               "{\"_id\":7,\"name\":\"Ann\",\"age\":30});"))))
+                               "{\"_id\":ObjectId(\"6655aa112233445566778899\"),\"name\":\"Ann\",\"age\":30});"))))
       ;; The snippet names the collection, the document and only the
       ;; selected field.
       (ert-info ("update the selected field")
@@ -579,7 +580,7 @@ It should explain an ended session and work on a lost one."
         (clutch-result-copy 'document-update-one-set)
         (should (equal (current-kill 0)
                        (concat "db.getCollection(\"users\").updateOne("
-                               "{\"_id\":7}, {\"$set\":{\"name\":\"Ann\"}});")))))))
+                               "{\"_id\":ObjectId(\"6655aa112233445566778899\")}, {\"$set\":{\"name\":\"Ann\"}});")))))))
 
 (ert-deftest clutch-test-non-sql-results-reject-sql-mutation-commands ()
   "Document and key/value results should reject SQL-only mutation commands."
