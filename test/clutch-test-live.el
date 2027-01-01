@@ -2831,7 +2831,7 @@ throughout."
                     (let ((coding-system-for-read 'utf-8-unix))
                       (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
                                      (if changed "x,x\n1,true\n2,false\n3,false\n4,false\n5,false\n"
-                                       "x,x\n1,\"中文,a\"\n2,\"a\nb\"\n3,\"\"\n4,\n5,NULL\n"))))))))
+                                       "x,x\n1,\"中文,a\"\n2,\"a\r\nb\"\n3,\"\"\n4,\n5,NULL\n"))))))))
             (when (and (eq clutch-test-backend 'pg) (fboundp 'pgsql-copy-out-async))
               (clutch-db-set-auto-commit conn nil)
               (with-temp-buffer
