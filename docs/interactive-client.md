@@ -100,7 +100,6 @@ Run `M-x clutch-export-query` (or `C-c ? e`) to export one read-only `SELECT` (i
 | `C-c C-a` | Toggle auto-commit when supported |
 | `C-c C-k` | Discard staged change at point |
 | `c` | Copy menu (TSV / CSV / Org table / `INSERT` / `UPDATE`; `-r` refines selection, `-h` toggles headers) |
-| `k` | Copy SQL, table metadata, and result sample as Markdown for an external agent |
 | `v` | Open full cell value viewer (JSON / XML / BLOB auto-detected) |
 | `\|` | Pipe current cell through a shell command |
 | `e` | Export menu (CSV / TSV / `INSERT` / `UPDATE`; `-h` headers, `-f` Clipboard vs File) |
@@ -330,16 +329,7 @@ Each connection has its own REPL, such as `*clutch REPL: sales*`. Choose it agai
 
 With a completion selected, `RET` accepts it. Otherwise `RET` sends the line. End a statement with `;` to execute it or continue at the `->` prompt. `SELECT` results open in the Result Browser.
 
-Extra `M-x` commands: `clutch-describe-refresh`, `clutch-object-show-ddl-or-source`, `clutch-describe-dwim`, `clutch-act-dwim`, `clutch-result-copy-pending-sql`, `clutch-result-save-pending-sql`, and `clutch-copy-context-for-agent`.
-
-## External Agent Context
-
-`M-x clutch-copy-context-for-agent` (or `k` in the main/result transient) copies a Markdown summary to the kill ring for ChatGPT, Claude, or another assistant without running any SQL:
-
-- The active query (selected region / DWIM statement in `clutch-mode`, or effective query with `WHERE` in `clutch-result-mode`)
-- Connection, backend, and schema info
-- Referenced table metadata from the describe cache (columns, comments, PK/FK tags, warmed indexes)
-- A bounded sample from the current or matching result buffer (excluding hidden row-identity columns; errors during metadata lookup are included explicitly)
+Extra `M-x` commands: `clutch-describe-refresh`, `clutch-object-show-ddl-or-source`, `clutch-describe-dwim`, `clutch-act-dwim`, `clutch-result-copy-pending-sql`, and `clutch-result-save-pending-sql`.
 
 ## Query Console
 
@@ -399,7 +389,7 @@ Without Embark, `C-c C-o` provides the same actions in a `transient` menu.
 
 Requires Transient 0.7.0 or newer (included in Emacs 30+). Press `C-c ?` in any Clutch buffer:
 
-- **SQL console:** Connection (including `S` Prepare SSH), Objects (including `v` ER view), Transaction (shown only on transaction-capable connections), Run (execute / export / `E` explain plan), and Tools (REPL, indirect edit, `k` copy agent context).
+- **SQL console:** Connection (including `S` Prepare SSH), Objects (including `v` ER view), Transaction (shown only on transaction-capable connections), Run (execute / export / `E` explain plan), and Tools (REPL and indirect edit).
 - **Redis console:** `C-c ? x` and `C-c C-c` run the current line (semicolons stay part of the Redis command).
 - **Result buffer:** Query group includes Preview SQL (`x`); Edit group shows staged counts and reveals Submit, Discard, and Copy/Save staged SQL (`y`/`Y`) when changes exist; Inspect group opens full viewers (`v`).
 - **Record buffer:** Navigate, Inspect (`v`), Mutate (`C-c '`, `C-c C-c`, `C-c C-k`, `I`), and Refresh/Quit.
@@ -463,4 +453,3 @@ Enable `M-x clutch-debug-mode`, reproduce the failure, and open `*clutch-debug*`
 - `clutch-jdbc-fetch-size` (default 500, range 1–10,000)
 - `clutch-primary-object-types` (`'("TABLE" "VIEW" "SYNONYM" "COLLECTION" "KEY")`)
 - `clutch-sql-completion-case-style` (`preserve`, `downcase`, or `upcase` for SQL keywords; identifiers always keep catalog spelling and dialect quoting)
-- `clutch-agent-context-max-result-rows` (20), `clutch-agent-context-max-cell-width` (200)

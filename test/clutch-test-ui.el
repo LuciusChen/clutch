@@ -2109,8 +2109,7 @@ table with its schema."
            'fake-conn sql result 0
            :row-identity-prep prep
            :server-pageable t
-           :result-context context
-           :source-buffer (current-buffer))
+           :result-context context)
           (with-current-buffer result-name
             (should (equal clutch--result-source-table "orders")))))))
   (let* ((source-win (selected-window))
@@ -2141,8 +2140,7 @@ table with its schema."
             (select-window source-win)
             (clutch-result--display-select
              'fake-conn "SELECT name FROM users" result 0
-             :server-pageable t
-             :source-buffer (current-buffer)))
+             :server-pageable t))
           (with-current-buffer result-name
             (should (equal clutch--column-pixel-widths [100]))))
       (when (window-live-p result-win)
@@ -2208,8 +2206,7 @@ table with its schema."
              '(:sql "SELECT * FROM users"
                :table "users"
                :identity-status unsupported)
-             :server-pageable t
-             :source-buffer (current-buffer))
+             :server-pageable t)
             (with-current-buffer result-name
               (should-not clutch--buffer-error-details))
             (let ((entry (gethash conn clutch--problem-records-by-conn)))

@@ -678,7 +678,7 @@ When TARGET-SUFFIX is non-nil, export through a link to that suffix."
                     (clutch-test--with-minibuffer-answers (list format encoding)
                       (call-interactively #'clutch-export-query)))
                   (should (= (length executed) query-count))
-                  (should-not clutch--last-result-buffer)
+                  (should-not (clutch-test--result-buffer))
                   (should-not (clutch-db--foreground-busy-p conn))
                   (should (equal (with-temp-buffer
                                    (insert-file-contents path)
@@ -2018,7 +2018,7 @@ fails signals before any SQL is sent."
                   (insert sql)
                   (let ((signaled (should-error (clutch-execute-buffer)
                                                 :type 'user-error)))
-                    (setq result clutch--last-result-buffer)
+                    (setq result (clutch-test--result-buffer))
                     (should (eq clutch-connection conn))
                     (should (string-match-p
                              (format "\\`Statement %d failed: .*%s"
@@ -2060,7 +2060,7 @@ fails signals before any SQL is sent."
                            (push (apply #'format fmt args) messages))))
                 (save-selected-window
                   (call-interactively (key-binding (kbd "C-c C-c")))))
-              (with-current-buffer clutch--last-result-buffer
+              (with-current-buffer (clutch-test--result-buffer)
                 (should (derived-mode-p 'clutch-result-mode))
                 (should (string-match-p "missing_users" (buffer-string))))
               (should-not messages)
@@ -2078,8 +2078,8 @@ fails signals before any SQL is sent."
                   (should (equal (cadr display) "●"))
                   (should (eq (get-text-property 0 'face (cadr display))
                               'clutch-failed-sql-marker-face))))))
-        (when (buffer-live-p clutch--last-result-buffer)
-          (kill-buffer clutch--last-result-buffer))))))
+        (when-let* ((result (clutch-test--result-buffer)))
+          (kill-buffer result))))))
 
 (ert-deftest clutch-test-display-error-result-renders-result-buffer ()
   "SQL errors should render in the result buffer without source overlays."
@@ -2217,13 +2217,13 @@ call when a backend interrupt succeeds."
               (should-not (clutch-db-live-p conn))
               (should (eq details-cleared conn))
               (should-not clutch--execution-start-time)
-              (with-current-buffer clutch--last-result-buffer
+              (with-current-buffer (clutch-test--result-buffer)
                 (should (string-match-p "query timed out" (buffer-string)))
                 (should (string-match-p
                          (regexp-quote clutch--transaction-outcome-unknown-message)
                          (buffer-string)))))
-          (when (buffer-live-p clutch--last-result-buffer)
-            (kill-buffer clutch--last-result-buffer)))))))
+          (when-let* ((result (clutch-test--result-buffer)))
+            (kill-buffer result)))))))
 
 (ert-deftest clutch-test-replacement-connection-keeps-the-commit-mode ()
   "Replacement preserves commit mode and discards an unusable new connection."
@@ -3463,7 +3463,7 @@ there, and the result keeps its rows and its unknown total."
                         clutch--conn-sql-product 'oracle)
             (clutch--execute sql)
             (clutch-test--await-queries)
-            (setq result-buf clutch--last-result-buffer))
+            (setq result-buf (clutch-test--result-buffer)))
           (should (buffer-live-p result-buf))
           (should (= (length query-sqls) 1))
           (should (string-match-p "ROWNUM <= 3" (car query-sqls)))
@@ -3551,7 +3551,7 @@ there, and the result keeps its rows and its unknown total."
                         clutch--conn-sql-product 'mysql)
             (clutch--execute sql)
             (clutch-test--await-queries)
-            (setq result-buf clutch--last-result-buffer))
+            (setq result-buf (clutch-test--result-buffer)))
           (should (buffer-live-p result-buf))
           (with-current-buffer result-buf
             (should clutch--result-server-pageable)

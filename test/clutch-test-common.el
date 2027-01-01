@@ -233,6 +233,10 @@ Driving a Transient menu this way runs its real suffixes and switches."
     (switch-to-buffer (current-buffer))
     (execute-kbd-macro (kbd keys))))
 
+(defun clutch-test--result-buffer ()
+  "Find the result buffer for the current connection, if any."
+  (clutch--connection-view-buffer clutch-connection (clutch-result--buffer-name)))
+
 (defun clutch-test--submit-console-sql (&rest statements)
   "Enter each of STATEMENTS in the current console and press C-c C-c."
   (dolist (sql statements)
@@ -544,7 +548,7 @@ both buffers, and stop the refresh timer, even when BODY fails."
                                '(:backend sqlite :database ":memory:"))
                    (insert ,sql)
                    (clutch-execute-buffer)
-                   (setq ,result clutch--last-result-buffer))
+                   (setq ,result (clutch-test--result-buffer)))
                  (set-window-buffer (selected-window) ,result)
                  (with-current-buffer ,result ,@body))
              (clutch--execution-refresh-stop)

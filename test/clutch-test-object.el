@@ -451,7 +451,7 @@ The exact-name match only needs entries under the name's prefix."
                                  (lambda (_entry)
                                    (insert "SELECT * FROM orders")
                                    (clutch-execute-buffer)
-                                   clutch--last-result-buffer)))
+                                   (clutch-test--result-buffer))))
             (ert-info ((if (symbolp command) (symbol-name command) "SELECT"))
               (let ((views
                      (mapcar
@@ -635,7 +635,8 @@ The exact-name match only needs entries under the name's prefix."
          (detail-calls 0)
          (column "new_col")
          describe-buffer)
-    (clutch--store-object-cache conn nil)
+    (clutch--store-object-cache
+     conn '((:name "users_email_idx" :target-table "USERS" :type "INDEX" :unique t)))
     (puthash "USERS" '("id" "old_col") schema)
     (puthash conn schema clutch--schema-cache)
     (puthash "USERS" '(:column-details ((:name "old_col"))
@@ -645,7 +646,8 @@ The exact-name match only needs entries under the name's prefix."
     (puthash conn metadata clutch--table-metadata-cache)
     (puthash conn '("USERS" "ORDERS") clutch--column-details-queue-cache)
     (puthash conn (cons "USERS" 7) clutch--column-details-active-cache)
-    (cl-letf (((symbol-function 'clutch-db-table-comment) #'ignore)
+    (cl-letf (((symbol-function 'clutch-db-table-comment)
+               (lambda (&rest _) "application users"))
               ((symbol-function 'clutch-db-list-tables)
                (lambda (_conn) (signal 'clutch-db-error '("catalog unavailable"))))
               ((symbol-function 'clutch-db-column-details)
@@ -653,7 +655,10 @@ The exact-name match only needs entries under the name's prefix."
                  (should (eq connection conn))
                  (should (equal table "USERS"))
                  (cl-incf detail-calls)
-                 `((:name "id" :type "int") (:name ,column :type "text"))))
+                 `((:name "id" :type "int" :primary-key t)
+                   (:name "email" :type "text" :nullable nil :comment "login email"
+                    :foreign-key (:ref-table "orgs" :ref-column "id"))
+                   (:name ,column :type "text"))))
               ((symbol-function 'clutch-db-list-columns)
                (lambda (&rest _) (ert-fail "Fresh column details were bypassed"))))
       (unwind-protect
@@ -670,6 +675,11 @@ The exact-name match only needs entries under the name's prefix."
             (with-current-buffer describe-buffer
               (should (string-match-p "new_col" (buffer-string)))
               (should-not (string-match-p "old_col" (buffer-string)))
+              (should (search-forward "Comment\n  application users" nil t))
+              (should (re-search-forward "id[[:space:]]+int[[:space:]]+NOT NULL, PK" nil t))
+              (should (re-search-forward
+                       "email[[:space:]]+text[[:space:]]+NOT NULL, FK -> orgs.id, login email" nil t))
+              (should (re-search-forward "Indexes (1)\n  users_email_idx[[:space:]]+UNIQUE" nil t))
               (should (= detail-calls 1))
               (setq column "changed_col")
               (clutch-describe-refresh t t)
@@ -943,7 +953,7 @@ The exact-name match only needs entries under the name's prefix."
               (call-interactively (key-binding (kbd "C-c C-j"))))
             (should (string-prefix-p (car (split-string source "\n")) (buffer-string)))
             (call-interactively (key-binding (kbd "C-c C-c")))
-            (with-current-buffer clutch--last-result-buffer
+            (with-current-buffer (clutch-test--result-buffer)
               (unwind-protect
                   (should (equal (car clutch--result-columns) column))
                 (kill-buffer)))))))))

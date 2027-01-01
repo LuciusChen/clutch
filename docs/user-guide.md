@@ -247,7 +247,7 @@ Quick reference (full details and all shortcuts are in the [interactive client g
 
 - **Execute & navigate:** `C-c C-c` runs the region or statement at point; `C-c ?` opens the transient menu; `C-x o` / `C-x b` switches to results.
 - **Completion & lookup:** `C-c TAB` completes SQL identifiers (including qualified `schema.` tables, `alias.` columns, and derived-table columns); `M-.` jumps from a SQL alias to its definition in the statement; `C-c C-j` / `C-c C-d` / `C-c C-o` browse, describe, and act on database objects.
-- **Result grid:** `RET` opens vertical Record view; `{` / `}` jump to the first/last visible columns; `s` cycles sorting; `/` filters the current page; `C-s` / `C-r` isearch also finds column headers; `c` copies the current cell or selection; `e` exports all result rows; `k` (`M-x clutch-copy-context-for-agent`) copies SQL, table metadata, and a result sample as Markdown for an external AI agent.
+- **Result grid:** `RET` opens vertical Record view; `{` / `}` jump to the first/last visible columns; `s` cycles sorting; `/` filters the current page; `C-s` / `C-r` isearch also finds column headers; `c` copies the current cell or selection; `e` exports all result rows.
 - **Staged editing:** `C-c '` edits a cell or Record field (opening JSON values in a JSON editor automatically); `i` / `I` opens a new or cloned insert form; `d` stages row deletion; `C-c C-k` discards the staged change at point; `C-c C-c` previews and submits all staged changes.
 
 ## Timeouts, Interrupts, and Customization

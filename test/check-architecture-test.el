@@ -272,8 +272,7 @@
            ("clutch-query" defcustom t clutch-console-directory
             clutch-console-yank-cleanup)
            ("clutch-connection" defvar t clutch--source-window)
-           ("clutch-query" defvar-local t clutch--last-query
-            clutch--last-result-buffer)
+           ("clutch-query" defvar-local t clutch--last-query)
            ("clutch-schema" defcustom t
             clutch-schema-refresh-idle-delay-seconds)
            ("clutch-sql" defcustom t clutch-sql-completion-case-style)
@@ -281,8 +280,7 @@
            ("clutch-object" defcustom t clutch-object-warmup-idle-delay-seconds
             clutch-primary-object-types clutch-sql-product)
            ("clutch-result" defcustom t clutch-result-window-height
-            clutch-agent-context-max-result-rows
-            clutch-agent-context-max-cell-width clutch-column-width-step
+            clutch-column-width-step
             clutch-csv-export-default-coding-system)
            ("clutch-result" defvar-local t clutch--base-query)
            ("clutch-ui" defcustom t clutch-result-max-rows clutch-column-width-max

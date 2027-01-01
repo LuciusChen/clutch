@@ -866,14 +866,6 @@ buffer text and cached metadata differ only by case."
                    (string-equal (downcase needle)
                                  (downcase candidate)))))
 
-(defun clutch--statement-table-identifiers-in-sql (sql)
-  "Return table identifiers referenced in SQL.
-String literals and comments are ignored.  Returned names are normalized to
-bare table identifiers because clutch metadata methods are scoped to the
-current database/schema."
-  (delete-dups
-   (car (clutch--extract-tables-and-aliases sql 0 (length sql)))))
-
 (defun clutch--qualified-identifier-qualifier (beg)
   "Return the qualifier token immediately preceding BEG, or nil.
 For input like `u.name', returns `u' when BEG starts at `name'."

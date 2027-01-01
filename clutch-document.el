@@ -25,7 +25,6 @@
 (require 'transient)
 
 (declare-function clutch-act-dwim "clutch-object" (&optional entry))
-(declare-function clutch-copy-context-for-agent "clutch-result" ())
 (declare-function clutch-describe-dwim "clutch-object" (&optional entry))
 (declare-function clutch-jump "clutch-object" (&optional entry))
 
@@ -489,8 +488,7 @@ path expressions."
     ("x" "DWIM"               clutch-execute-dwim)
     ("p" "Explain query"      clutch-mongodb-explain-query-at-point)
     ("r" "Region"             clutch-execute-region)
-    ("b" "Buffer"             clutch-execute-buffer)
-    ("k" "Copy agent context" clutch-copy-context-for-agent)]
+    ("b" "Buffer"             clutch-execute-buffer)]
    ["Objects"
     ("j" "Jump to object"   clutch-jump)
     ("D" "Describe object"  clutch-describe-dwim)

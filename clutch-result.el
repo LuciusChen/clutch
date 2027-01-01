@@ -62,16 +62,6 @@ fraction.  Values must be greater than zero and no greater than one."
                (float :tag "Height fraction"))
   :group 'clutch)
 
-(defcustom clutch-agent-context-max-result-rows 20
-  "Maximum number of current result rows copied for external agent context."
-  :type 'natnum
-  :group 'clutch)
-
-(defcustom clutch-agent-context-max-cell-width 200
-  "Maximum width of a single copied cell in external agent context."
-  :type 'natnum
-  :group 'clutch)
-
 (defcustom clutch-column-width-step 2
   "Step size for widening/narrowing columns with +/-."
   :type 'natnum
@@ -729,10 +719,10 @@ scrolled to."
 (cl-defun clutch-result--display-select
     (connection sql result elapsed
                 &key row-identity-prep server-pageable
-                result-context resolution-context source-buffer)
+                result-context resolution-context)
   "Display SELECT RESULT for SQL on CONNECTION in a result buffer.
-ROW-IDENTITY-PREP, SERVER-PAGEABLE, RESULT-CONTEXT, RESOLUTION-CONTEXT,
-SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
+ROW-IDENTITY-PREP, SERVER-PAGEABLE, RESULT-CONTEXT, RESOLUTION-CONTEXT
+and ELAPSED are produced by the query execution layer."
   (let* ((page-size clutch-result-max-rows)
          (buf (clutch--connection-view-buffer connection (clutch-result--buffer-name) t))
          (same-query (with-current-buffer buf
@@ -781,9 +771,6 @@ SOURCE-BUFFER, and ELAPSED are produced by the query execution layer."
          buf connection sql identity-error)
         (clutch--forget-problem-record buf connection))
       (clutch--load-fk-info))
-    (when (buffer-live-p source-buffer)
-      (with-current-buffer source-buffer
-        (setq-local clutch--last-result-buffer buf)))
     (clutch-result--show-buffer buf)
     (unless same-query
       (clutch-result--reset-view buf))
@@ -997,12 +984,10 @@ SQL is the query text, ELAPSED the time in seconds.
 If the result has columns, shows a table; otherwise shows DML summary."
   (let ((conn (clutch-db-result-connection result)))
     (if (clutch-db-result-columns result)
-        (clutch-result--display-select conn sql result elapsed
-                                      :source-buffer (current-buffer))
+        (clutch-result--display-select conn sql result elapsed)
       (let ((buf (clutch--connection-view-buffer conn (clutch-result--buffer-name) t))
             (params clutch--connection-params)
             (product clutch--conn-sql-product))
-        (setq-local clutch--last-result-buffer buf)
         (with-current-buffer buf
           (clutch-result-mode)
           (setq-local clutch--last-query sql)
@@ -1211,7 +1196,6 @@ If the result has columns, shows a table; otherwise shows DML summary."
     (define-key map "s" #'clutch-result-sort-by-column)
     (define-key map "R" #'clutch-result-add-relation)
     (define-key map "c" #'clutch-result-copy-dispatch)
-    (define-key map "k" #'clutch-copy-context-for-agent)
     (define-key map "v" #'clutch-result-view-value)
     (define-key map "|" #'clutch-result-shell-command-on-cell)
     (define-key map "?" #'clutch-result-column-info)
@@ -2269,173 +2253,6 @@ Header controls tabular copy formats and defaults to Yes."
    ("D" "Delete one"      clutch-result-copy-document-delete-one
     :if (lambda () (clutch-result--action-supported-p 'document-delete-one)))])
 
-
-;;;; Agent context export
-
-(defun clutch--agent-context-current-sql ()
-  "Return SQL text that should anchor an external agent context export."
-  (cl-labels ((sql-from-bounds
-               (bounds)
-               (pcase-let ((`(,beg . ,end) bounds))
-                 (string-trim (buffer-substring-no-properties beg end))))
-              (dwim-sql
-               ()
-               (let ((sql (sql-from-bounds (clutch--dwim-bounds-at-point))))
-                 (if (not (string-empty-p sql))
-                     sql
-                   (save-excursion
-                     (skip-chars-backward " \t\n\r;")
-                     (when (and (not (bobp))
-                                (eq (char-after) ?\;))
-                       (backward-char))
-                     (unless (eobp)
-                       (sql-from-bounds (clutch--dwim-bounds-at-point))))))))
-    (let ((sql
-           (cond
-            ((derived-mode-p 'clutch-result-mode)
-             (clutch-result--effective-query))
-            ((use-region-p)
-             (buffer-substring-no-properties (region-beginning) (region-end)))
-            ((derived-mode-p 'clutch-mode)
-             (dwim-sql))
-            (t clutch--last-query))))
-      (when (stringp sql)
-        (string-trim sql)))))
-
-(defun clutch--agent-context-tables (sql)
-  "Return table names that should be documented for SQL."
-  (let ((tables (clutch--statement-table-identifiers-in-sql sql)))
-    (if (and (derived-mode-p 'clutch-result-mode)
-             clutch--result-source-table
-             (not (clutch--identifier-match clutch--result-source-table
-                                            tables)))
-        (append tables (list clutch--result-source-table))
-      tables)))
-
-(defun clutch--agent-context-text (conn sql &optional tables)
-  "Return Markdown context text for CONN, SQL, and optional TABLES."
-  (cl-labels
-      ((inline-value
-        (value)
-        (let ((text (replace-regexp-in-string
-                     "[\n\r\t ]+" " "
-                     (clutch--format-value value))))
-          (setq text (string-trim text))
-          (if (> (string-width text) clutch-agent-context-max-cell-width)
-              (truncate-string-to-width text clutch-agent-context-max-cell-width
-                                        nil nil "...")
-            text)))
-       (format-tsv-line
-        (values)
-        (mapconcat #'inline-value values "\t"))
-       (row-list
-        (row)
-        (cond
-         ((vectorp row)
-          (cl-loop for i below (length row) collect (aref row i)))
-         ((listp row) row)
-         (t (list row))))
-       (sql-match-p
-        (a b)
-        (let ((a (and (stringp a) (clutch-db-sql-normalize a)))
-              (b (and (stringp b) (clutch-db-sql-normalize b))))
-          (and a b (string= a b))))
-       (matching-result-buffer
-        ()
-        (cond
-         ((derived-mode-p 'clutch-result-mode)
-          (current-buffer))
-         ((and (buffer-live-p clutch--last-result-buffer)
-               (with-current-buffer clutch--last-result-buffer
-                 (and (derived-mode-p 'clutch-result-mode)
-                      clutch--result-columns
-                      (sql-match-p sql (clutch-result--effective-query)))))
-          clutch--last-result-buffer)))
-       (result-sample
-        ()
-        (when-let* ((result-buffer (matching-result-buffer)))
-          (with-current-buffer result-buffer
-            (when (and (derived-mode-p 'clutch-result-mode)
-                       clutch--result-columns)
-              (let* ((rows (clutch--result-display-rows))
-                     (col-indices (clutch--visible-columns))
-                     (columns (clutch--column-names-for-indices col-indices))
-                     (max-rows (max 0 clutch-agent-context-max-result-rows))
-                     (sample (cl-subseq rows 0 (min max-rows (length rows)))))
-                (when columns
-                  (concat
-                   "## Result sample\n\n"
-                   (format "Showing %d of %d visible rows from the latest matching result buffer.\n\n"
-                           (length sample) (length rows))
-                   "```text\n"
-                   (format-tsv-line columns)
-                   "\n"
-                   (mapconcat
-                    (lambda (row)
-                      (let ((values (row-list row)))
-                        (format-tsv-line
-                         (mapcar (lambda (i) (nth i values)) col-indices))))
-                    sample
-                    "\n")
-                   (when sample "\n")
-                   "```\n\n")))))))
-       (connection-section
-        ()
-        (let ((schema (clutch-db-current-schema conn))
-              (database (clutch-db-database conn)))
-          (concat "## Connection\n\n"
-                  (format "- Backend: %s\n" (clutch-db-display-name conn))
-                  (format "- Connection: %s\n" (clutch--connection-key conn))
-                  (format "- Database: %s\n" (or database "none"))
-                  (format "- Current schema/database: %s\n\n"
-                          (or schema database "none")))))
-       (table-section
-        (table)
-        (concat
-         "## Table: " table "\n\n"
-         (condition-case err
-             (concat "```text\n"
-                     (clutch--object-describe-text
-                      conn
-                      (list :name table :type "TABLE"))
-                     "\n```\n\n")
-           ((clutch-db-error user-error)
-            (let ((message (clutch-db--error-message err)))
-              (format "- Table metadata unavailable: %s\n\n" message)))))))
-    (let* ((tables (or tables (clutch--agent-context-tables sql)))
-           (sample (result-sample)))
-      (with-temp-buffer
-        (insert "# Clutch database context\n\n")
-        (insert (connection-section))
-        (insert "## SQL\n\n```sql\n" sql "\n```\n\n")
-        (insert "## Referenced tables\n\n")
-        (if tables
-            (insert (mapconcat (lambda (table) (concat "- " table)) tables "\n")
-                    "\n\n")
-          (insert "- None detected\n\n"))
-        (when sample
-          (insert sample))
-        (dolist (table tables)
-          (insert (table-section table)))
-        (string-trim-right (buffer-string))))))
-
-;;;###autoload
-(defun clutch-copy-context-for-agent ()
-  "Copy current SQL, result sample, and related metadata for an external agent.
-The copied Markdown is intended for tools such as ChatGPT, Claude, or
-DeepSeek.  The command uses the current connection's metadata APIs and the
-latest matching result buffer; it does not execute the SQL being copied."
-  (interactive)
-  (clutch--ensure-connection)
-  (let ((sql (clutch--agent-context-current-sql)))
-    (when (or (null sql) (string-empty-p sql))
-      (user-error "No SQL context to copy"))
-    (let* ((tables (clutch--agent-context-tables sql))
-           (text (clutch--agent-context-text clutch-connection sql tables)))
-      (kill-new text)
-      (message "Copied context for %s table%s"
-               (clutch--message-count (length tables))
-               (if (= (length tables) 1) "" "s")))))
 
 ;;;; Cell and region selection
 
@@ -5021,8 +4838,7 @@ The connection comes from the cached render state, not from the server."
      :inapt-if-not clutch-result--column-name-at-point)]
    ["Copy / Export"
     ("c" "Copy..." clutch-result-copy-dispatch)
-    ("e" "Export..." clutch-result-export)
-    ("k" "Copy agent context" clutch-copy-context-for-agent)]
+    ("e" "Export..." clutch-result-export)]
     ["Layout"
     ("=" "Widen column"      clutch-result-widen-column :transient t)
     ("-" "Narrow column"     clutch-result-narrow-column :transient t)
