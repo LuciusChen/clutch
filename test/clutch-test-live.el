@@ -221,7 +221,7 @@ Skips if neither `clutch-test-password' nor `clutch-test-url' is set."
                   (insert (format "SELECT P AS parent_alias, %s.*, id + 1 AS extra FROM %s" child target))
                   (clutch-execute-buffer))
                 (clutch-test--await-queries)
-                (setq rows-buffer (buffer-local-value 'clutch--last-result-buffer source))
+                (setq rows-buffer (with-current-buffer source (clutch-test--result-buffer)))
                 (with-current-buffer rows-buffer
                   (clutch-test--await (lambda () (assq 0 clutch--fk-info)))
                   (let ((send (symbol-function 'clutch-jdbc--send)) requests)
@@ -239,7 +239,7 @@ Skips if neither `clutch-test-password' nor `clutch-test-url' is set."
                         (clutch-execute-buffer))
                       (clutch-test--await-queries)
                       (setq requests nil)
-                      (with-current-buffer (buffer-local-value 'clutch--last-result-buffer source)
+                      (with-current-buffer rows-buffer
                         (clutch--goto-cell 0 0)
                         (clutch-result-edit-cell)
                         (clutch-result-edit-cancel))
@@ -505,7 +505,7 @@ uncommitted work behind."
                         (clutch-test--run-in-console query)
                         (should (equal (alist-get 'sql (nth 1 (assoc "execute" requests)))
                                        query))
-                        (with-current-buffer clutch--last-result-buffer
+                        (with-current-buffer (clutch-test--result-buffer)
                           (should (equal clutch--result-rows '((1))))))
                     (clutch-db-query conn (format "DROP KEYSPACE %s" keyspace))))
                 (cl-letf (((symbol-function 'yes-or-no-p) #'always))
@@ -536,7 +536,7 @@ uncommitted work behind."
                     (should (equal (alist-get 'sql (nth 1 (assoc "execute" requests)))
                                    (concat query "\nLIMIT 4")))
                     (should-not (assoc "fetch" requests))
-                    (with-current-buffer clutch--last-result-buffer
+                    (with-current-buffer (clutch-test--result-buffer)
                       (should (equal clutch--result-columns '("ts" "payload")))
                       (should (equal clutch--result-rows '((3 "{}") (2 "{}") (1 "{}"))))
                       (should-not clutch--result-server-pageable)
@@ -2805,7 +2805,7 @@ throughout."
                             (should (zerop pages))
                           (should (> pages 0)))
                         (should (string-prefix-p "Exported 5 rows" exported)))
-                      (should-not clutch--last-result-buffer)
+                      (should-not (clutch-test--result-buffer))
                       (should-not clutch--execution-start-time)
                       (should-not (clutch-db--foreground-busy-p conn))
                       (should (equal (with-temp-buffer (insert-file-contents path)
@@ -3068,7 +3068,7 @@ output, as a remote file does, and keeps every row in order."
                                    (substring expected offset (min (length expected) (+ offset 100)))
                                    (substring actual offset (min (length actual) (+ offset 100)))))))))
                   (when (clutch-jdbc-conn-p conn) (should (equal export-queries (list select))))
-                  (should-not clutch--last-result-buffer)
+                  (should-not (clutch-test--result-buffer))
                   (should-not (clutch-db--foreground-busy-p conn)))))
             (should waited)
             (clutch-test--with-live-result-buffer " *wide grid export*"
@@ -4281,7 +4281,7 @@ mode keeps such a transaction open for `clutch-commit' to end."
            (state () (plist-get clutch--connection-render-state :transaction-state))
            (delete-first-row ()
              (let ((session (clutch-test--server-session-id clutch-connection)))
-               (with-current-buffer clutch--last-result-buffer
+               (with-current-buffer (clutch-test--result-buffer)
                  (clutch--goto-cell 0 0)
                  (clutch-test--type-keys "d C-c C-c y e s RET")
                  (clutch-test--await-queries)

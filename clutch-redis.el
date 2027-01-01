@@ -175,9 +175,7 @@ lists.  Stop before those lists can grow without bound."
     ("j" "Jump to key" clutch-jump)
     ("D" "Describe key" clutch-describe-dwim)
     ("o" "Object actions" clutch-act-dwim)
-    ("s" "Refresh keys" clutch-refresh-schema)]
-   ["Tools"
-    ("k" "Copy agent context" clutch-copy-context-for-agent)]])
+    ("s" "Refresh keys" clutch-refresh-schema)]])
 
 (defvar clutch-redis-mode-map
   (make-sparse-keymap)

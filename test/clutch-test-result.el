@@ -224,7 +224,7 @@ connection keeps its warning that the transaction outcome is unknown."
                      :elapsed 0.1
                      :result-context '(:keep-result-on-error t)
                      :source-buffer (current-buffer)))
-              (with-current-buffer clutch--last-result-buffer
+              (with-current-buffer (clutch-result--buffer-name)
                 (should (derived-mode-p 'clutch-result-mode))
                 (should (string-match-p
                          (concat "Hint: .*"
@@ -794,105 +794,7 @@ after the edit is staged."
                                       :type 'user-error))
                        "Cannot build UPDATE: selected columns are not writable source columns: name"))))))
 
-;;;; Agent context copy
-
-(defun clutch-test--copy-agent-context ()
-  "Run `clutch-copy-context-for-agent' with deterministic metadata.
-Return the copied text.  The metadata has what SQLite does not report:
-table and column comments and an index."
-  (let ((clutch--table-metadata-cache (make-hash-table :test 'eq))
-        (clutch--object-cache (make-hash-table :test 'eq))
-        kill-ring
-        kill-ring-yank-pointer)
-    (cl-letf (((symbol-function 'clutch--ensure-connection)
-               #'ignore)
-              ((symbol-function 'clutch--connection-key)
-               (lambda (_conn) "app@db.local:5432/app"))
-              ((symbol-function 'clutch-db-display-name)
-               (lambda (_conn) "PostgreSQL"))
-              ((symbol-function 'clutch-db-database)
-               (lambda (_conn) "app"))
-              ((symbol-function 'clutch-db-current-schema)
-               (lambda (_conn) "public"))
-              ((symbol-function 'clutch-db-table-comment)
-               (lambda (_conn table &optional _schema)
-                 (when (string= table "users")
-                   "application users")))
-              ((symbol-function 'clutch-db-column-details)
-               (lambda (_conn table)
-                 (when (string= table "users")
-                   (list (list :name "id" :type "bigint"
-                               :nullable nil :primary-key t)
-                         (list :name "email" :type "text"
-                               :nullable nil :comment "login email"
-                               :foreign-key '(:ref-table "orgs"
-                                              :ref-column "id"))))))
-              ((symbol-function 'clutch-db-table-objects)
-               (lambda (_conn table category)
-                 (when (and (string= table "users") (eq category 'indexes))
-                   (list (list :name "users_email_idx" :type "INDEX"
-                               :target-table "users" :unique t))))))
-      (clutch-copy-context-for-agent)
-      (current-kill 0))))
-
-(defconst clutch-test--agent-context-schema
-  '("CREATE TABLE orgs (id INTEGER PRIMARY KEY)"
-    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT NOT NULL REFERENCES orgs(id))"
-    "INSERT INTO users VALUES (1, 'ada', 'ada@example.com'), (2, 'bob', 'bob@example.com')")
-  "SQLite schema behind the agent context tests.")
-
-(ert-deftest clutch-test-copy-context-for-agent-from-query-console ()
-  "Agent context copy should use the public query-console command path."
-  (clutch-test--with-sqlite-connection conn
-    (dolist (sql clutch-test--agent-context-schema)
-      (clutch-db-query conn sql))
-    (dolist (case '(("normal" "SELECT id, email FROM users WHERE active = 1" t)
-                    ("trailing semicolon"
-                     "SELECT id, email FROM users WHERE active = 1;" nil)))
-      (pcase-let ((`(,label ,sql ,check-metadata) case))
-        (ert-info ((format "case: %s" label))
-          (with-temp-buffer
-            (clutch-mode)
-            (insert sql)
-            (setq-local clutch-connection conn)
-            (let (kill-ring kill-ring-yank-pointer)
-              (clutch-copy-context-for-agent)
-              (let ((copied (current-kill 0)))
-                (should (string-match-p
-                         "SELECT id, email FROM users WHERE active = 1" copied))
-                (should (string-match-p "## Table: users" copied))
-                (when check-metadata
-                  (should (string-match-p "# Clutch database context" copied))
-                  (should (string-match-p "- Backend: SQLite" copied))
-                  (should (string-match-p "- Connection: sqlite::memory:"
-                                          copied))
-                  (should (string-match-p "users (TABLE)" copied))
-                  (should (string-match-p "Columns (3)" copied))
-                  (should (string-match-p "id[[:space:]]+integer[[:space:]]+PK"
-                                          copied))
-                  (should (string-match-p
-                           "email[[:space:]]+text[[:space:]]+NOT NULL, FK -> orgs.id"
-                           copied))))))))))
-  ;; Comments and indexes, which SQLite does not report, show as well.
-  (ert-info ("case: comments and indexes")
-    (with-temp-buffer
-      (clutch-mode)
-      (insert "SELECT id, email FROM users WHERE active = 1")
-      (setq-local clutch-connection 'fake-conn)
-      (let ((copied (clutch-test--copy-agent-context)))
-        (should (string-match-p "Comment\n  application users" copied))
-        (should (string-match-p
-                 "email[[:space:]]+text[[:space:]]+NOT NULL, FK -> orgs.id, login email"
-                 copied))
-        (should (string-match-p "Indexes (1)" copied))
-        (should (string-match-p "users_email_idx[[:space:]]+UNIQUE"
-                                copied))
-        (should-not (string-match-p "Row identity candidates" copied))))))
-
-(ert-deftest clutch-test-result-mode-k-copies-agent-context ()
-  "The documented result-mode k binding should copy agent context."
-  (should (eq (lookup-key clutch-result-mode-map "k")
-              #'clutch-copy-context-for-agent)))
+;;;; Result headers
 
 (ert-deftest clutch-test-result-mode-header-follows-row-text ()
   "Result headers should follow buffer-local text scaling exactly once.
@@ -949,70 +851,6 @@ family is remapped, so text scaling still applies once."
            (list 'mouse-1
                  (list (selected-window) event-position '(0 . 0) 0)))
           (should (eq delegated 'set-point)))))))
-
-(ert-deftest clutch-test-copy-context-for-agent-includes-result-samples ()
-  "Agent context copy should include a sample of the latest matching result.
-A result buffer copies its effective SQL and current sample rows, and a
-query console includes its latest result's sample while that result's SQL
-is the console's."
-  (let ((clutch-agent-context-max-result-rows 1)
-        kill-ring
-        kill-ring-yank-pointer)
-    (clutch-test--with-sqlite-result (conn result)
-        clutch-test--agent-context-schema
-        "SELECT name, email FROM users ORDER BY id"
-      ;; The primary key is not selected, so a hidden row identity is.
-      (should (equal (plist-get clutch--row-identity :indices) '(2)))
-      (let ((console (cl-find-if
-                      (lambda (buffer)
-                        (and (not (eq buffer result))
-                             (eq (buffer-local-value 'clutch--last-result-buffer
-                                                     buffer)
-                                 result)))
-                      (buffer-list))))
-        (ert-info ("console of the result")
-          (with-current-buffer console
-            (clutch-copy-context-for-agent)
-            (let ((copied (current-kill 0)))
-              (should (string-match-p "## Result sample" copied))
-              (should (string-match-p
-                       "```text\nname\temail\nada\tada@example.com\n```"
-                       copied)))))
-        (ert-info ("filtered result")
-          (clutch-test--with-minibuffer-answers '("email" "LIKE '%example.com'")
-            (clutch-result-apply-filter)
-            (clutch-test--await-queries))
-          (clutch-copy-context-for-agent)
-          (let ((copied (current-kill 0)))
-            (should (string-match-p
-                     (concat "SELECT \\* FROM (SELECT name, email FROM users[^)]*) "
-                             "[^\n]*WHERE \"email\" LIKE '%example.com'")
-                     copied))
-            (should (string-match-p "## Result sample" copied))
-            (should (string-match-p "Showing 1 of 2 visible rows" copied))
-            (should (string-match-p
-                     "```text\nname\temail\nada\tada@example.com\n```"
-                     copied))
-            (should-not (string-match-p "clutch__rid" copied))
-            (should-not (string-match-p "bob" copied))))
-        (ert-info ("console once the result's SQL is not its own")
-          (with-current-buffer console
-            (clutch-copy-context-for-agent)
-            (should-not (string-match-p "## Result sample"
-                                        (current-kill 0))))))))
-  ;; The copied SQL is the result's base query under its filter, not the
-  ;; text it last ran.
-  (ert-info ("filtered result state")
-    (clutch-test--with-result-state
-        (:base-query "SELECT id, email FROM users"
-         :where-filter "active = 1"
-         :source-table "users"
-         :columns '("id" "email")
-         :rows '((1 "ada@example.com")))
-      (should (string-match-p
-               (concat "SELECT \\* FROM (SELECT id, email FROM users) "
-                       "AS _clutch_filter WHERE active = 1")
-               (clutch-test--copy-agent-context))))))
 
 ;;;; Aggregate and copy
 
@@ -2005,12 +1843,9 @@ relation added by hand starts at the same field, offered after the key."
                 (with-temp-buffer
                   (clutch-mode)
                   (setq-local clutch-connection conn)
-                  (let ((source (current-buffer)))
-                    (clutch-test--execute-and-present
-                     (format "SELECT %s FROM %s" projection (or table "shops")) conn)
-                    (setq result-buf
-                          (buffer-local-value 'clutch--last-result-buffer
-                                              source))))
+                  (clutch-test--execute-and-present
+                   (format "SELECT %s FROM %s" projection (or table "shops")) conn)
+                  (setq result-buf (clutch-test--result-buffer)))
                 (ert-run-idle-timers)))
       (unwind-protect
           (progn

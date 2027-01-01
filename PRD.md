@@ -35,7 +35,7 @@ Query cancellation and timeout handling must leave the connection reusable only 
 
 ### Results and object views
 
-Results must support keyboard navigation, record/value views, bounded paging, sorting and filtering where semantically safe, copying/export, and context export. Rendering should use cached structured data rather than reparsing displayed text.
+Results must support keyboard navigation, record/value views, bounded paging, sorting and filtering where semantically safe, copying, and export. Rendering should use cached structured data rather than reparsing displayed text.
 
 Describe and object-definition views must use the generic backend contract and degrade clearly when a capability is unavailable. Presentation refreshes must not own connection or metadata policy.
 

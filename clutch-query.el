@@ -81,9 +81,6 @@ not flash.  The flash uses `pulse', so `pulse-flag' and
 (defvar-local clutch--last-query nil
   "Last executed SQL query string.")
 
-(defvar-local clutch--last-result-buffer nil
-  "Latest result buffer produced from this query source buffer.")
-
 (declare-function clutch-result--display-error
                   "clutch-result"
                   (connection sql summary message &optional elapsed hint))
@@ -1578,8 +1575,7 @@ executed or failed."
            :row-identity-prep (plist-get outcome :row-identity-prep)
            :server-pageable (plist-get outcome :server-pageable)
            :result-context (plist-get outcome :result-context)
-           :resolution-context (plist-get outcome :resolution-context)
-           :source-buffer source-buffer)
+           :resolution-context (plist-get outcome :resolution-context))
         (clutch-result--display result sql elapsed))
       (clutch--retire-dead-query-connection connection))))
 
@@ -1656,9 +1652,9 @@ confirmation on destructive operations."
 (defun clutch--show-execution-error
     (source-buffer connection sql err &optional elapsed context region)
   "Record ERR for SQL on CONNECTION and render the execution error result.
-SOURCE-BUFFER is updated with the failed SQL marker and last result buffer
-when live.  ELAPSED records the failed duration.  CONTEXT is merged into
-stored diagnostics.  REGION is an optional (BEG . END) source range to mark.
+Mark the optional REGION (BEG . END) in SOURCE-BUFFER if it is live.
+ELAPSED records the failed duration.  CONTEXT is merged into the stored
+diagnostics.
 Return the failure summary."
   (let* ((failure (clutch--remember-execute-error
                    source-buffer connection sql err context))
@@ -1677,12 +1673,7 @@ Return the failure summary."
       (with-current-buffer source-buffer
         (clutch--mark-failed-sql-region
          (car region) (cdr region) display-summary)))
-    (let ((buf (clutch-result--display-error
-                connection sql display-summary message elapsed hint)))
-      (when (and (buffer-live-p source-buffer)
-                 (buffer-live-p buf))
-        (with-current-buffer source-buffer
-          (setq-local clutch--last-result-buffer buf))))
+    (clutch-result--display-error connection sql display-summary message elapsed hint)
     summary))
 
 (defun clutch--execute-and-mark (sql beg end &optional at-point)
@@ -2529,8 +2520,7 @@ server nothing."
     ("s" "Refresh schema" clutch-refresh-schema)]
    ["Tools"
     ("R" "REPL" clutch-repl)
-    ("'" "Indirect edit" clutch-edit-indirect)
-    ("k" "Copy agent context" clutch-copy-context-for-agent)]])
+    ("'" "Indirect edit" clutch-edit-indirect)]])
 
 (provide 'clutch-query)
 ;;; clutch-query.el ends here

@@ -1078,6 +1078,18 @@ Otherwise the scanner skips past the JOIN token and misses the joined table."
                    "select * from `order_items` oi join \"users\" u"
                    ("order_items" "users")
                    (("oi" . "order_items") ("u" . "users")))
+                  ("join after literal FROM"
+                   "SELECT 'FROM ignored' FROM public.users u JOIN orders o ON o.user_id = u.id"
+                   ("users" "orders") (("u" . "users") ("o" . "orders")))
+                  ("delete and alter"
+                   "DELETE FROM logs WHERE id = 1; ALTER TABLE users ADD COLUMN flag int;"
+                   ("logs" "users") nil)
+                  ("unique index"
+                   "CREATE UNIQUE INDEX orders_user_idx ON sales.orders (user_id);"
+                   ("orders") nil)
+                  ("multiline index"
+                   "CREATE INDEX orders_user_idx\n  ON sales.orders (user_id);"
+                   ("orders") nil)
                   ("multiline from"
                    "SELECT
     case_code
@@ -1102,21 +1114,6 @@ ORDER BY id"
                  (apply real-string-match args))))
       (should (equal (clutch--extract-tables-and-aliases sql 0 end)
                      '(("users") ("u" . "users")))))))
-
-(ert-deftest clutch-test-statement-table-identifiers-in-sql-covers-common-dml-and-ddl ()
-  "SQL-string table scanning should cover agent-context DML and DDL inputs."
-  (should (equal (clutch--statement-table-identifiers-in-sql
-                  "SELECT 'FROM ignored' FROM public.users u JOIN orders o ON o.user_id = u.id")
-                 '("users" "orders")))
-  (should (equal (clutch--statement-table-identifiers-in-sql
-                  "DELETE FROM logs WHERE id = 1; ALTER TABLE users ADD COLUMN flag int;")
-                 '("logs" "users")))
-  (should (equal (clutch--statement-table-identifiers-in-sql
-                  "CREATE UNIQUE INDEX orders_user_idx ON sales.orders (user_id);")
-                 '("orders")))
-  (should (equal (clutch--statement-table-identifiers-in-sql
-                  "CREATE INDEX orders_user_idx\n  ON sales.orders (user_id);")
-                 '("orders"))))
 
 (ert-deftest clutch-test-source-table-detection-uses-top-level-from ()
   "Result source-table detection should ignore literals and preserve table names."

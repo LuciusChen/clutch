@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Removed `clutch-copy-context-for-agent` and its `k` shortcut.
 - In Auto mode on native MySQL and PostgreSQL, grid edits now join a transaction opened with `BEGIN` on the same connection. Run `COMMIT` or `ROLLBACK` in the console to finish all changes together.
 
 ### Fixed

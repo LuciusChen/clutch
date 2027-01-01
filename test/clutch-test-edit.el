@@ -1049,16 +1049,16 @@ for deletion."
               (clutch-test--submit-console-sql
                "CREATE TABLE t (id INTEGER PRIMARY KEY)" "INSERT INTO t VALUES (1)"
                "BEGIN" "INSERT INTO t VALUES (2)" select)
-              (with-current-buffer clutch--last-result-buffer
+              (with-current-buffer (clutch-test--result-buffer)
                 (clutch--goto-cell 0 0)
                 (should-error (clutch-test--type-keys "d C-c C-c y e s RET")
                               :type 'user-error)
                 (clutch-test--type-keys "C-c C-k"))
               (clutch-test--submit-console-sql select)
-              (with-current-buffer clutch--last-result-buffer
+              (with-current-buffer (clutch-test--result-buffer)
                 (should (equal (mapcar #'car clutch--result-rows) '(1 2))))
               (clutch-test--submit-console-sql "ROLLBACK" select)
-              (with-current-buffer clutch--last-result-buffer
+              (with-current-buffer (clutch-test--result-buffer)
                 (should (equal (mapcar #'car clutch--result-rows) '(1)))))
           (kill-buffer console))))))
 
